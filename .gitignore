@@ -1,0 +1,30 @@
+# Local planning & spec drafts
+02-mcp-guard.md
+IMPLEMENTATION_PLAN.md
+
+# Go build & test artifacts
+/bin/
+/mcp-guard
+*.exe
+*.out
+coverage.txt
+
+# Python / uv
+py/.venv/
+py/.pytest_cache/
+py/.ruff_cache/
+**/__pycache__/
+*.pyc
+
+# Runtime state, traces & lockfiles
+.mcp-guard/
+traces/
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+mcp-lock.json
+
+# Eval & crawler caches
+py/ecosystem/.cache/
+eval_results/
