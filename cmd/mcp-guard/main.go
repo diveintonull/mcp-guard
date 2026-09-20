@@ -1,0 +1,500 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/diveintonull/mcp-guard/internal/lockfile"
+	"github.com/diveintonull/mcp-guard/internal/protocol"
+	"github.com/diveintonull/mcp-guard/internal/trace"
+)
+
+const appVersion = "0.1.0"
+
+func main() {
+	if len(os.Args) < 2 {
+		printUsage()
+		os.Exit(2)
+	}
+
+	var err error
+	switch os.Args[1] {
+	case "proxy":
+		err = runProxy(os.Args[2:])
+	case "lock":
+		err = runLock(os.Args[2:])
+	case "scan":
+		err = runScan(os.Args[2:])
+	case "replay":
+		err = runReplay(os.Args[2:])
+	case "version", "--version", "-v":
+		fmt.Printf("mcp-guard v%s\n", appVersion)
+		return
+	case "help", "--help", "-h":
+		printUsage()
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n\n", os.Args[1])
+		printUsage()
+		os.Exit(2)
+	}
+
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func printUsage() {
+	fmt.Fprintln(os.Stderr, `mcp-guard - Transparent MCP runtime security gateway & observability platform
+
+Usage:
+  mcp-guard proxy   [flags] -- <server-cmd...>
+  mcp-guard lock    [flags] -- <server-cmd...>
+  mcp-guard scan    [flags] [-- <server-cmd...>]
+  mcp-guard replay  [flags] [trace_id]
+  mcp-guard version`)
+}
+
+func runProxy(args []string) error {
+	fs := flag.NewFlagSet("proxy", flag.ContinueOnError)
+	mode := fs.String("mode", "stdio", "proxy transport mode: stdio or http")
+	serverName := fs.String("server", "", "logical upstream server name")
+	lockPath := fs.String("lock", "", "path to mcp-lock.json")
+	traceDir := fs.String("trace-dir", "traces", "directory for JSONL/SQLite traces (empty to disable)")
+	traceID := fs.String("trace-id", "", "explicit trace_id override")
+	listenAddr := fs.String("listen", ":8080", "http proxy listen address")
+	upstreamURL := fs.String("upstream", "", "upstream MCP HTTP URL (http mode)")
+	blockPoison := fs.Bool("block-poison", true, "block poisoned tool definitions in tools/list")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var lf *lockfile.LockFile
+	if *lockPath != "" {
+		loaded, err := lockfile.Load(*lockPath)
+		if err != nil {
+			return err
+		}
+		lf = loaded
+	}
+
+	var rec *trace.Recorder
+	if *traceDir != "" {
+		var err error
+		rec, err = trace.NewRecorder(trace.RecorderConfig{Dir: *traceDir})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rec.Close() }()
+	}
+
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	guard := &lockfile.GuardInterceptor{
+		LockFile:      lf,
+		BlockOnPoison: *blockPoison,
+		OnEvent: func(ev lockfile.Event) {
+			logger.Warn("lockfile guard triggered", "server", ev.Server, "decision", ev.Decision, "rule", ev.Rule, "detail", ev.Detail)
+		},
+	}
+
+	var traceIC *trace.TraceInterceptor
+	if rec != nil {
+		tid := *traceID
+		if tid == "" {
+			tid = fmt.Sprintf("run_%s", time.Now().UTC().Format("20060102_150405"))
+		}
+		traceIC = &trace.TraceInterceptor{
+			Recorder: rec,
+			TraceID:  tid,
+		}
+	}
+
+	chain := protocol.NewChainInterceptor(guard, traceIC)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	switch strings.ToLower(*mode) {
+	case "stdio":
+		cmdArgs := fs.Args()
+		if len(cmdArgs) == 0 {
+			return errors.New("stdio proxy requires upstream server command after --")
+		}
+		srv := *serverName
+		if srv == "" {
+			srv = cmdArgs[0]
+		}
+		proxy, err := protocol.NewStdioProxy(protocol.StdioProxyConfig{
+			ServerName:  srv,
+			Command:     cmdArgs[0],
+			Args:        cmdArgs[1:],
+			Interceptor: chain,
+			Stderr:      os.Stderr,
+			Logger:      logger,
+		})
+		if err != nil {
+			return err
+		}
+		return proxy.Run(ctx, os.Stdin, os.Stdout)
+
+	case "http":
+		if *upstreamURL == "" {
+			return errors.New("http proxy requires --upstream URL")
+		}
+		srv := *serverName
+		if srv == "" {
+			srv = *upstreamURL
+		}
+		proxy, err := protocol.NewHTTPProxy(protocol.HTTPProxyConfig{
+			ServerName:  srv,
+			UpstreamURL: *upstreamURL,
+			ListenAddr:  *listenAddr,
+			Interceptor: chain,
+			Logger:      logger,
+		})
+		if err != nil {
+			return err
+		}
+		return proxy.ListenAndServe(ctx)
+
+	default:
+		return fmt.Errorf("unsupported proxy mode %q", *mode)
+	}
+}
+
+func runLock(args []string) error {
+	fs := flag.NewFlagSet("lock", flag.ContinueOnError)
+	mode := fs.String("mode", "stdio", "upstream transport mode: stdio or http")
+	serverName := fs.String("server", "", "logical server name in lockfile")
+	outPath := fs.String("out", "mcp-lock.json", "output lockfile path")
+	upstreamURL := fs.String("upstream", "", "upstream MCP HTTP URL (http mode)")
+	strict := fs.Bool("strict", false, "fail if high/critical poisoning findings are detected")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	tools, resolvedServer, err := fetchUpstreamTools(ctx, *mode, *serverName, *upstreamURL, fs.Args())
+	if err != nil {
+		return err
+	}
+
+	findings := lockfile.ScanTools(tools)
+	for _, f := range findings {
+		fmt.Fprintf(os.Stderr, "[%s] %s (%s.%s): %s\n", f.Severity, f.RuleID, f.ToolName, f.Field, f.Reason)
+	}
+	if *strict && lockfile.HasBlockingFindings(findings) {
+		return fmt.Errorf("lock aborted: %d poisoning finding(s) detected in strict mode", len(findings))
+	}
+
+	var lf *lockfile.LockFile
+	if existing, loadErr := lockfile.Load(*outPath); loadErr == nil {
+		lf = existing
+		if err := lf.UpdateServer(resolvedServer, tools); err != nil {
+			return err
+		}
+	} else {
+		lf, err = lockfile.Generate(resolvedServer, tools)
+		if err != nil {
+			return err
+		}
+	}
+	if err := lockfile.Save(*outPath, lf); err != nil {
+		return err
+	}
+	fmt.Printf("Locked %d tool(s) for server %q -> %s\n", len(tools), resolvedServer, *outPath)
+	return nil
+}
+
+func runScan(args []string) error {
+	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
+	mode := fs.String("mode", "stdio", "source mode: stdio, http, or file")
+	filePath := fs.String("file", "", "JSON file containing tools/list result or tool array")
+	upstreamURL := fs.String("upstream", "", "upstream MCP HTTP URL (http mode)")
+	asJSON := fs.Bool("json", false, "output findings as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var tools []protocol.Tool
+	if *mode == "file" || *filePath != "" {
+		if *filePath == "" {
+			return errors.New("file scan requires --file path")
+		}
+		var err error
+		tools, err = loadToolsFromFile(*filePath)
+		if err != nil {
+			return err
+		}
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		var err error
+		tools, _, err = fetchUpstreamTools(ctx, *mode, "", *upstreamURL, fs.Args())
+		if err != nil {
+			return err
+		}
+	}
+
+	findings := lockfile.ScanTools(tools)
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{
+			"tools_scanned": len(tools),
+			"findings":      findings,
+		})
+	} else {
+		fmt.Printf("Scanned %d tool(s): %d finding(s)\n", len(tools), len(findings))
+		for _, f := range findings {
+			fmt.Printf("  - [%s] %s | tool=%s field=%s | %s (match=%q)\n",
+				f.Severity, f.RuleID, f.ToolName, f.Field, f.Reason, f.Match)
+		}
+	}
+	if lockfile.HasBlockingFindings(findings) {
+		return fmt.Errorf("blocking tool poisoning patterns detected (%d findings)", len(findings))
+	}
+	return nil
+}
+
+func runReplay(args []string) error {
+	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
+	traceDir := fs.String("trace-dir", "traces", "directory containing JSONL/SQLite traces")
+	exportPath := fs.String("export", "", "export matched trace to JSONL file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	rest := fs.Args()
+	if len(rest) == 0 {
+		summaries, err := trace.ListTraces(*traceDir)
+		if err != nil {
+			return err
+		}
+		if len(summaries) == 0 {
+			fmt.Println("No traces recorded.")
+			return nil
+		}
+		for _, s := range summaries {
+			fmt.Printf("%s | spans=%d blocked=%d tainted=%d | %s -> %s\n",
+				s.TraceID, s.SpanCount, s.BlockedCount, s.TaintedSpans, s.FirstSeen, s.LastSeen)
+		}
+		return nil
+	}
+
+	records, err := trace.LoadTrace(*traceDir, rest[0])
+	if err != nil {
+		return err
+	}
+	if *exportPath != "" {
+		f, err := os.Create(*exportPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = f.Close() }()
+		if err := trace.ExportJSONL(records, f); err != nil {
+			return err
+		}
+		fmt.Printf("Exported %d span(s) to %s\n", len(records), *exportPath)
+		return nil
+	}
+	return trace.FormatTimeline(records, os.Stdout)
+}
+
+func fetchUpstreamTools(ctx context.Context, mode, serverName, upstreamURL string, cmdArgs []string) ([]protocol.Tool, string, error) {
+	switch strings.ToLower(mode) {
+	case "stdio":
+		if len(cmdArgs) == 0 {
+			return nil, "", errors.New("stdio mode requires server command after --")
+		}
+		if serverName == "" {
+			serverName = cmdArgs[0]
+		}
+		tools, err := fetchToolsStdio(ctx, cmdArgs)
+		return tools, serverName, err
+	case "http":
+		if upstreamURL == "" {
+			return nil, "", errors.New("http mode requires --upstream URL")
+		}
+		if serverName == "" {
+			serverName = upstreamURL
+		}
+		tools, err := fetchToolsHTTP(ctx, upstreamURL)
+		return tools, serverName, err
+	default:
+		return nil, "", fmt.Errorf("unsupported mode %q", mode)
+	}
+}
+
+func fetchToolsStdio(ctx context.Context, cmdArgs []string) ([]protocol.Tool, error) {
+	cmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
+	inPipe, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	outPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = inPipe.Close()
+		_ = cmd.Wait()
+	}()
+
+	reader := bufio.NewReaderSize(outPipe, 64*1024)
+	send := func(payload string) error {
+		_, wErr := io.WriteString(inPipe, payload+"\n")
+		return wErr
+	}
+
+	if err := send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"mcp-guard","version":"0.1.0"}}}`); err != nil {
+		return nil, err
+	}
+	if _, err := readNextResponseForID(reader, "1"); err != nil {
+		return nil, fmt.Errorf("initialize handshake failed: %w", err)
+	}
+	if err := send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`); err != nil {
+		return nil, err
+	}
+	if err := send(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`); err != nil {
+		return nil, err
+	}
+	listMsg, err := readNextResponseForID(reader, "2")
+	if err != nil {
+		return nil, fmt.Errorf("tools/list failed: %w", err)
+	}
+	if listMsg.Error != nil {
+		return nil, listMsg.Error
+	}
+	var res protocol.ToolsListResult
+	if err := json.Unmarshal(listMsg.Result, &res); err != nil {
+		return nil, fmt.Errorf("decode tools/list result: %w", err)
+	}
+	return res.Tools, nil
+}
+
+func readNextResponseForID(r *bufio.Reader, idKey string) (*protocol.Message, error) {
+	for {
+		line, err := r.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			if msg, decErr := protocol.DecodeMessage(trimmed); decErr == nil && msg.IDKey() == idKey {
+				return msg, nil
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+func fetchToolsHTTP(ctx context.Context, upstreamURL string) ([]protocol.Tool, error) {
+	client := &http.Client{Timeout: 15 * time.Second}
+	post := func(sessionID, payload string) (*protocol.Message, string, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL, strings.NewReader(payload))
+		if err != nil {
+			return nil, sessionID, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if sessionID != "" {
+			req.Header.Set(protocol.HeaderMCPSessionID, sessionID)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, sessionID, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if s := resp.Header.Get(protocol.HeaderMCPSessionID); s != "" {
+			sessionID = s
+		}
+		if resp.StatusCode >= 400 {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			return nil, sessionID, fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		}
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		if strings.Contains(ct, "text/event-stream") {
+			br := bufio.NewReaderSize(resp.Body, 64*1024)
+			for {
+				line, rErr := br.ReadBytes('\n')
+				trimmed := bytes.TrimSpace(line)
+				if bytes.HasPrefix(trimmed, []byte("data:")) {
+					raw := bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte("data:")))
+					if msg, dErr := protocol.DecodeMessage(raw); dErr == nil && msg.IsResponse() {
+						return msg, sessionID, nil
+					}
+				}
+				if rErr != nil {
+					return nil, sessionID, rErr
+				}
+			}
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+		if err != nil {
+			return nil, sessionID, err
+		}
+		if len(bytes.TrimSpace(body)) == 0 {
+			return nil, sessionID, nil
+		}
+		msg, err := protocol.DecodeMessage(body)
+		return msg, sessionID, err
+	}
+
+	_, sessID, err := post("", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"mcp-guard","version":"0.1.0"}}}`)
+	if err != nil {
+		return nil, err
+	}
+	_, sessID, _ = post(sessID, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	listMsg, _, err := post(sessID, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
+	if err != nil {
+		return nil, err
+	}
+	if listMsg == nil {
+		return nil, errors.New("empty response for tools/list")
+	}
+	if listMsg.Error != nil {
+		return nil, listMsg.Error
+	}
+	var res protocol.ToolsListResult
+	if err := json.Unmarshal(listMsg.Result, &res); err != nil {
+		return nil, err
+	}
+	return res.Tools, nil
+}
+
+func loadToolsFromFile(path string) ([]protocol.Tool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var listRes protocol.ToolsListResult
+	if err := json.Unmarshal(data, &listRes); err == nil && len(listRes.Tools) > 0 {
+		return listRes.Tools, nil
+	}
+	var tools []protocol.Tool
+	if err := json.Unmarshal(data, &tools); err != nil {
+		return nil, fmt.Errorf("parse tools JSON %q: %w", path, err)
+	}
+	return tools, nil
+}
