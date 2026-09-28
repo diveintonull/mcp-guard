@@ -1,0 +1,217 @@
+package policy
+
+import (
+	"fmt"
+	"os"
+	"regexp"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Action represents a policy enforcement outcome.
+type Action string
+
+const (
+	ActionAllow Action = "allow"
+	ActionDeny  Action = "deny"
+	ActionHITL  Action = "hitl"
+)
+
+// TrustLevel classifies whether a tool's output comes from a trusted or untrusted source.
+type TrustLevel string
+
+const (
+	TrustTrusted   TrustLevel = "trusted"
+	TrustUntrusted TrustLevel = "untrusted"
+)
+
+// PolicyConfig models the declarative YAML policy configuration for mcp-guard.
+type PolicyConfig struct {
+	Version  string                `yaml:"version"`
+	Defaults DefaultsConfig        `yaml:"defaults"`
+	Tools    map[string]ToolPolicy `yaml:"tools"`
+	Secrets  SecretsConfig         `yaml:"secrets"`
+}
+
+// DefaultsConfig defines fallback behavior and global gateway settings.
+type DefaultsConfig struct {
+	OnUnknownTool       Action        `yaml:"on_unknown_tool"`
+	HITLTimeout         string        `yaml:"hitl_timeout"`
+	HITLTimeoutDuration time.Duration `yaml:"-"`
+	HITLWebhookURL      string        `yaml:"hitl_webhook_url"`
+	ClassifierURL       string        `yaml:"classifier_url"`
+}
+
+// ToolPolicy configures trust level, taint behavior, and argument validation for a tool.
+type ToolPolicy struct {
+	TrustLevel     TrustLevel `yaml:"trust_level"`
+	Risk           string     `yaml:"risk"`
+	Action         Action     `yaml:"action"`
+	OnTainted      Action     `yaml:"on_tainted"`
+	AllowedDomains []string   `yaml:"allowed_domains"`
+	DeniedDomains  []string   `yaml:"denied_domains"`
+	AllowedPaths   []string   `yaml:"allowed_paths"`
+	DenyPaths      []string   `yaml:"deny_paths"`
+	DenyPatterns   []string   `yaml:"deny_patterns"`
+	AllowPatterns  []string   `yaml:"allow_patterns"`
+	MaxArgLength   int        `yaml:"max_arg_length"`
+
+	compiledDenyPatterns  []*regexp.Regexp
+	compiledAllowPatterns []*regexp.Regexp
+}
+
+// CompiledDenyPatterns returns precompiled regexps for DenyPatterns.
+func (tp ToolPolicy) CompiledDenyPatterns() []*regexp.Regexp {
+	return tp.compiledDenyPatterns
+}
+
+// CompiledAllowPatterns returns precompiled regexps for AllowPatterns.
+func (tp ToolPolicy) CompiledAllowPatterns() []*regexp.Regexp {
+	return tp.compiledAllowPatterns
+}
+
+// SecretsConfig configures credential brokering and response redaction.
+type SecretsConfig struct {
+	RedactInResponse bool                     `yaml:"redact_in_response"`
+	CustomPatterns   []SecretPatternConfig    `yaml:"custom_patterns"`
+	Bindings         map[string]SecretBinding `yaml:"bindings"`
+}
+
+// SecretPatternConfig defines an additional regex pattern to scrub from tool responses.
+type SecretPatternConfig struct {
+	Name     string         `yaml:"name"`
+	Pattern  string         `yaml:"pattern"`
+	compiled *regexp.Regexp `yaml:"-"`
+}
+
+// Compiled returns the precompiled regex for this custom secret pattern.
+func (s SecretPatternConfig) Compiled() *regexp.Regexp {
+	return s.compiled
+}
+
+// SecretBinding maps an upstream MCP server to a scoped credential injection rule.
+type SecretBinding struct {
+	EnvVar       string        `yaml:"env_var"`
+	Header       string        `yaml:"header"`
+	HeaderPrefix string        `yaml:"header_prefix"`
+	SourceEnv    string        `yaml:"source_env"`
+	Value        string        `yaml:"value"`
+	Scope        string        `yaml:"scope"`
+	TTL          string        `yaml:"ttl"`
+	TTLDuration  time.Duration `yaml:"-"`
+}
+
+// LoadConfig reads, parses, normalizes, and validates a YAML policy file.
+func LoadConfig(path string) (*PolicyConfig, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read policy file %q: %w", path, err)
+	}
+	return ParseConfig(data)
+}
+
+// ParseConfig parses, normalizes, and validates YAML policy bytes.
+func ParseConfig(data []byte) (*PolicyConfig, error) {
+	var cfg PolicyConfig
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("parse policy yaml: %w", err)
+	}
+	if err := cfg.normalizeAndValidate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func (c *PolicyConfig) normalizeAndValidate() error {
+	if c.Version == "" {
+		c.Version = "1"
+	}
+	if c.Defaults.OnUnknownTool == "" {
+		c.Defaults.OnUnknownTool = ActionAllow
+	} else if !isValidAction(c.Defaults.OnUnknownTool) {
+		return fmt.Errorf("invalid defaults.on_unknown_tool: %q", c.Defaults.OnUnknownTool)
+	}
+
+	if c.Defaults.HITLTimeout == "" {
+		c.Defaults.HITLTimeoutDuration = 60 * time.Second
+	} else {
+		d, err := time.ParseDuration(c.Defaults.HITLTimeout)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("invalid defaults.hitl_timeout %q: %v", c.Defaults.HITLTimeout, err)
+		}
+		c.Defaults.HITLTimeoutDuration = d
+	}
+
+	if c.Tools == nil {
+		c.Tools = make(map[string]ToolPolicy)
+	}
+	for name, tp := range c.Tools {
+		if tp.TrustLevel != "" && tp.TrustLevel != TrustTrusted && tp.TrustLevel != TrustUntrusted {
+			return fmt.Errorf("tool %q has invalid trust_level %q", name, tp.TrustLevel)
+		}
+		if tp.Action != "" && !isValidAction(tp.Action) {
+			return fmt.Errorf("tool %q has invalid action %q", name, tp.Action)
+		}
+		if tp.OnTainted != "" && !isValidAction(tp.OnTainted) {
+			return fmt.Errorf("tool %q has invalid on_tainted %q", name, tp.OnTainted)
+		}
+		if tp.MaxArgLength < 0 {
+			return fmt.Errorf("tool %q max_arg_length cannot be negative", name)
+		}
+
+		tp.compiledDenyPatterns = make([]*regexp.Regexp, 0, len(tp.DenyPatterns))
+		for _, pat := range tp.DenyPatterns {
+			re, err := regexp.Compile(pat)
+			if err != nil {
+				return fmt.Errorf("tool %q invalid deny_pattern %q: %w", name, pat, err)
+			}
+			tp.compiledDenyPatterns = append(tp.compiledDenyPatterns, re)
+		}
+
+		tp.compiledAllowPatterns = make([]*regexp.Regexp, 0, len(tp.AllowPatterns))
+		for _, pat := range tp.AllowPatterns {
+			re, err := regexp.Compile(pat)
+			if err != nil {
+				return fmt.Errorf("tool %q invalid allow_pattern %q: %w", name, pat, err)
+			}
+			tp.compiledAllowPatterns = append(tp.compiledAllowPatterns, re)
+		}
+
+		c.Tools[name] = tp
+	}
+
+	for i, sp := range c.Secrets.CustomPatterns {
+		if sp.Name == "" || sp.Pattern == "" {
+			return fmt.Errorf("secrets.custom_patterns[%d] requires non-empty name and pattern", i)
+		}
+		re, err := regexp.Compile(sp.Pattern)
+		if err != nil {
+			return fmt.Errorf("secrets.custom_patterns[%d] invalid regex %q: %w", i, sp.Pattern, err)
+		}
+		c.Secrets.CustomPatterns[i].compiled = re
+	}
+
+	if c.Secrets.Bindings == nil {
+		c.Secrets.Bindings = make(map[string]SecretBinding)
+	}
+	for srv, b := range c.Secrets.Bindings {
+		if b.TTL != "" {
+			d, err := time.ParseDuration(b.TTL)
+			if err != nil || d <= 0 {
+				return fmt.Errorf("secrets.bindings[%q] invalid ttl %q: %v", srv, b.TTL, err)
+			}
+			b.TTLDuration = d
+		}
+		if b.Header != "" && b.HeaderPrefix == "" && b.Header == "Authorization" {
+			b.HeaderPrefix = "Bearer "
+		}
+		c.Secrets.Bindings[srv] = b
+	}
+
+	return nil
+}
+
+func isValidAction(a Action) bool {
+	return a == ActionAllow || a == ActionDeny || a == ActionHITL
+}
