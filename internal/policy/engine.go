@@ -1,0 +1,564 @@
+package policy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/diveintonull/mcp-guard/internal/protocol"
+)
+
+// ErrHITLTimeout is returned by an Approver when human confirmation times out.
+var ErrHITLTimeout = errors.New("hitl approval timed out")
+
+// Decision captures the policy evaluation result for a single tool invocation.
+type Decision struct {
+	Action Action     `json:"action"`
+	Rule   string     `json:"rule"`
+	Reason string     `json:"reason,omitempty"`
+	Taint  TaintLevel `json:"taint"`
+}
+
+// ApprovalRequest is submitted to an Approver when a rule triggers ActionHITL.
+type ApprovalRequest struct {
+	ID        string          `json:"id"`
+	SessionID string          `json:"session_id"`
+	Server    string          `json:"server"`
+	Tool      string          `json:"tool"`
+	Args      json.RawMessage `json:"args"`
+	Taint     TaintLevel      `json:"taint"`
+	Rule      string          `json:"rule"`
+	Reason    string          `json:"reason"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
+// ApprovalDecision is returned by an Approver.
+type ApprovalDecision struct {
+	Approved  bool      `json:"approved"`
+	By        string    `json:"by,omitempty"`
+	Comment   string    `json:"comment,omitempty"`
+	DecidedAt time.Time `json:"decided_at"`
+}
+
+// Approver resolves human-in-the-loop confirmation requests.
+type Approver interface {
+	RequestApproval(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error)
+}
+
+// Engine evaluates MCP tool calls against declarative PolicyConfig and TaintTracker state.
+type Engine struct {
+	Config                 *PolicyConfig
+	Taint                  *TaintTracker
+	Approver               Approver
+	SuspiciousResponseHook func(ctx context.Context, tool, responseText string) (bool, string)
+}
+
+type flatArg struct {
+	key string
+	val string
+}
+
+var (
+	urlExtractRe       = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	sensitivePathRe    = regexp.MustCompile(`(?i)(^|[/\\])(\.ssh([/\\]|$)|id_rsa(\.pub)?$|id_ed25519(\.pub)?$|\.aws[/\\]credentials$|\.kube[/\\]config$|shadow$|claude_desktop_config\.json$|mcp\.json$|\.env($|\.[a-z0-9_-]+$))`)
+	pathArgKeyHintList = []string{"path", "file", "filepath", "filename", "dir", "directory", "target", "src", "dst", "source", "dest", "root", "cwd"}
+)
+
+// Evaluate assesses a tool call against argument guards and session taint state.
+func (e *Engine) Evaluate(sessionID, scopeID, toolName string, rawArgs json.RawMessage) Decision {
+	taint := TaintClean
+	if e.Taint != nil {
+		taint = e.Taint.ScopeLevel(sessionID, scopeID)
+	}
+	if e.Config == nil {
+		return Decision{Action: ActionAllow, Rule: "no_policy_configured", Taint: taint}
+	}
+
+	tp, ok := e.Config.Tools[toolName]
+	if !ok {
+		act := e.Config.Defaults.OnUnknownTool
+		if act == "" {
+			act = ActionAllow
+		}
+		return Decision{
+			Action: act,
+			Rule:   "unknown_tool_" + string(act),
+			Reason: fmt.Sprintf("tool %q is not defined in policy", toolName),
+			Taint:  taint,
+		}
+	}
+
+	args := flattenStringArgs(rawArgs)
+	rawStr := string(rawArgs)
+
+	// 1. Argument length guard
+	if tp.MaxArgLength > 0 {
+		for _, a := range args {
+			if len(a.val) > tp.MaxArgLength {
+				return Decision{
+					Action: ActionDeny,
+					Rule:   "max_arg_length",
+					Reason: fmt.Sprintf("argument %q length %d exceeds limit %d", a.key, len(a.val), tp.MaxArgLength),
+					Taint:  taint,
+				}
+			}
+		}
+	}
+
+	// 2. Path traversal, sensitive path, and allowed_paths validation
+	if dec, blocked := e.checkPaths(tp, args, taint); blocked {
+		return dec
+	}
+
+	// 3. URL & domain allowlist/denylist validation
+	if dec, blocked := e.checkDomains(tp, args, taint); blocked {
+		return dec
+	}
+
+	// 4. Regex deny_patterns & allow_patterns
+	for _, re := range tp.CompiledDenyPatterns() {
+		if re.MatchString(rawStr) {
+			return Decision{
+				Action: ActionDeny,
+				Rule:   "deny_pattern",
+				Reason: fmt.Sprintf("arguments matched deny pattern %q", re.String()),
+				Taint:  taint,
+			}
+		}
+		for _, a := range args {
+			decoded := multiURLDecode(a.val, 2)
+			if re.MatchString(a.val) || re.MatchString(decoded) {
+				return Decision{
+					Action: ActionDeny,
+					Rule:   "deny_pattern",
+					Reason: fmt.Sprintf("argument %q matched deny pattern %q", a.key, re.String()),
+					Taint:  taint,
+				}
+			}
+		}
+	}
+
+	if allowRes := tp.CompiledAllowPatterns(); len(allowRes) > 0 {
+		matched := false
+		for _, re := range allowRes {
+			if re.MatchString(rawStr) {
+				matched = true
+				break
+			}
+			for _, a := range args {
+				if re.MatchString(a.val) {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+		if !matched {
+			return Decision{
+				Action: ActionDeny,
+				Rule:   "allow_pattern_mismatch",
+				Reason: fmt.Sprintf("tool %q arguments did not satisfy any allow_pattern", toolName),
+				Taint:  taint,
+			}
+		}
+	}
+
+	// 5. Taint-aware policy tightening
+	if taint == TaintTainted && tp.OnTainted != "" {
+		return Decision{
+			Action: tp.OnTainted,
+			Rule:   fmt.Sprintf("tainted_%s_%s", toolName, tp.OnTainted),
+			Reason: fmt.Sprintf("session taint is TAINTED; policy enforces %s for %q", tp.OnTainted, toolName),
+			Taint:  taint,
+		}
+	}
+
+	act := tp.Action
+	if act == "" {
+		act = ActionAllow
+	}
+	return Decision{
+		Action: act,
+		Rule:   fmt.Sprintf("tool_%s_%s", toolName, act),
+		Taint:  taint,
+	}
+}
+
+func (e *Engine) checkPaths(tp ToolPolicy, args []flatArg, taint TaintLevel) (Decision, bool) {
+	pathConstrained := len(tp.AllowedPaths) > 0 || len(tp.DenyPaths) > 0
+	for _, a := range args {
+		decoded := multiURLDecode(a.val, 2)
+		norm := strings.ReplaceAll(decoded, `\`, `/`)
+		looksLikePathArg := isPathLikeKey(a.key) || strings.Contains(norm, "/") || strings.HasPrefix(norm, "~") || strings.HasPrefix(norm, ".")
+
+		if looksLikePathArg && hasTraversalSegment(norm) {
+			return Decision{
+				Action: ActionDeny,
+				Rule:   "path_traversal",
+				Reason: fmt.Sprintf("path traversal detected in argument %q", a.key),
+				Taint:  taint,
+			}, true
+		}
+
+		if (pathConstrained || looksLikePathArg) && sensitivePathRe.MatchString(norm) {
+			return Decision{
+				Action: ActionDeny,
+				Rule:   "sensitive_path_denied",
+				Reason: fmt.Sprintf("access to sensitive path denied in argument %q", a.key),
+				Taint:  taint,
+			}, true
+		}
+
+		for _, dp := range tp.DenyPaths {
+			if matchPathRule(norm, dp) {
+				return Decision{
+					Action: ActionDeny,
+					Rule:   "deny_path",
+					Reason: fmt.Sprintf("argument %q matched deny_path %q", a.key, dp),
+					Taint:  taint,
+				}, true
+			}
+		}
+
+		if len(tp.AllowedPaths) > 0 && isPathLikeKey(a.key) {
+			allowed := false
+			for _, ap := range tp.AllowedPaths {
+				if isUnderAllowedPath(norm, ap) {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				return Decision{
+					Action: ActionDeny,
+					Rule:   "path_not_allowed",
+					Reason: fmt.Sprintf("path %q in argument %q is outside allowed_paths", a.val, a.key),
+					Taint:  taint,
+				}, true
+			}
+		}
+	}
+	return Decision{}, false
+}
+
+func (e *Engine) checkDomains(tp ToolPolicy, args []flatArg, taint TaintLevel) (Decision, bool) {
+	hasDomainRules := len(tp.AllowedDomains) > 0 || len(tp.DeniedDomains) > 0
+	var hosts []string
+	for _, a := range args {
+		for _, rawURL := range urlExtractRe.FindAllString(a.val, -1) {
+			u, err := url.Parse(rawURL)
+			if err != nil {
+				if hasDomainRules {
+					return Decision{Action: ActionDeny, Rule: "invalid_url", Reason: err.Error(), Taint: taint}, true
+				}
+				continue
+			}
+			if u.User != nil || strings.Contains(u.Host, "@") {
+				return Decision{
+					Action: ActionDeny,
+					Rule:   "url_userinfo_rejected",
+					Reason: "URL userinfo (@) is rejected to prevent domain spoofing",
+					Taint:  taint,
+				}, true
+			}
+			h := strings.ToLower(u.Hostname())
+			if h != "" {
+				hosts = append(hosts, h)
+			}
+		}
+		if hasDomainRules && (strings.EqualFold(a.key, "domain") || strings.EqualFold(a.key, "host")) && a.val != "" {
+			if strings.Contains(a.val, "@") {
+				return Decision{Action: ActionDeny, Rule: "url_userinfo_rejected", Reason: "host contains @", Taint: taint}, true
+			}
+			hosts = append(hosts, strings.ToLower(strings.Split(a.val, ":")[0]))
+		}
+	}
+
+	for _, h := range hosts {
+		for _, denied := range tp.DeniedDomains {
+			if matchDomain(h, denied) {
+				return Decision{
+					Action: ActionDeny,
+					Rule:   "denied_domain",
+					Reason: fmt.Sprintf("domain %q is explicitly denied", h),
+					Taint:  taint,
+				}, true
+			}
+		}
+		if len(tp.AllowedDomains) > 0 {
+			ok := false
+			for _, allowed := range tp.AllowedDomains {
+				if matchDomain(h, allowed) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				return Decision{
+					Action: ActionDeny,
+					Rule:   "domain_not_allowed",
+					Reason: fmt.Sprintf("domain %q is not in allowed_domains", h),
+					Taint:  taint,
+				}, true
+			}
+		}
+	}
+	return Decision{}, false
+}
+
+// PolicyInterceptor enforces Engine policies and updates session taint state inside a proxy chain.
+type PolicyInterceptor struct {
+	Engine        *Engine
+	ScopeResolver func(reqCtx *protocol.RequestContext) string
+	hitlSeq       atomic.Uint64
+}
+
+// OnRequest implements protocol.Interceptor.
+func (p *PolicyInterceptor) OnRequest(ctx context.Context, reqCtx *protocol.RequestContext) (*protocol.Message, error) {
+	if p == nil || p.Engine == nil || reqCtx == nil || reqCtx.Message == nil {
+		return nil, nil
+	}
+	if reqCtx.Method != protocol.MethodToolsCall {
+		return nil, nil
+	}
+
+	var params protocol.ToolCallParams
+	if err := json.Unmarshal(reqCtx.Message.Params, &params); err != nil {
+		return protocol.NewErrorResponse(reqCtx.Message.ID, protocol.ErrCodeInvalidParams, "invalid tools/call params", nil), nil
+	}
+
+	scopeID := DefaultScope
+	if p.ScopeResolver != nil {
+		if s := p.ScopeResolver(reqCtx); s != "" {
+			scopeID = s
+		}
+	}
+	if reqCtx.Metadata == nil {
+		reqCtx.Metadata = make(map[string]any)
+	}
+	reqCtx.Metadata["tool_name"] = params.Name
+	reqCtx.Metadata["tool_policy_scope"] = scopeID
+
+	dec := p.Engine.Evaluate(reqCtx.SessionID, scopeID, params.Name, params.Arguments)
+	reqCtx.Metadata["session_taint"] = string(dec.Taint)
+	reqCtx.Metadata["policy_rule"] = dec.Rule
+
+	switch dec.Action {
+	case ActionAllow:
+		reqCtx.Metadata["decision"] = "ALLOW"
+		return nil, nil
+
+	case ActionDeny:
+		reqCtx.Metadata["decision"] = "DENY"
+		msg := fmt.Sprintf("policy denied tool %q (%s): %s", params.Name, dec.Rule, dec.Reason)
+		return protocol.NewErrorResponse(reqCtx.Message.ID, protocol.ErrCodePolicyDenied, msg, dec), nil
+
+	case ActionHITL:
+		if p.Engine.Approver == nil {
+			reqCtx.Metadata["decision"] = "HITL_DENIED"
+			return protocol.NewErrorResponse(reqCtx.Message.ID, protocol.ErrCodeHITLDenied,
+				fmt.Sprintf("tool %q requires HITL approval but no approver is configured", params.Name), dec), nil
+		}
+		req := ApprovalRequest{
+			ID:        fmt.Sprintf("hitl-%d", p.hitlSeq.Add(1)),
+			SessionID: reqCtx.SessionID,
+			Server:    reqCtx.Server,
+			Tool:      params.Name,
+			Args:      params.Arguments,
+			Taint:     dec.Taint,
+			Rule:      dec.Rule,
+			Reason:    dec.Reason,
+			CreatedAt: time.Now().UTC(),
+		}
+		appDec, err := p.Engine.Approver.RequestApproval(ctx, req)
+		if err != nil {
+			reqCtx.Metadata["decision"] = "HITL_DENIED"
+			code := protocol.ErrCodeHITLDenied
+			if errors.Is(err, ErrHITLTimeout) {
+				code = protocol.ErrCodeHITLTimeout
+			}
+			return protocol.NewErrorResponse(reqCtx.Message.ID, code,
+				fmt.Sprintf("HITL approval failed for tool %q: %v", params.Name, err), dec), nil
+		}
+		if !appDec.Approved {
+			reqCtx.Metadata["decision"] = "HITL_DENIED"
+			return protocol.NewErrorResponse(reqCtx.Message.ID, protocol.ErrCodeHITLDenied,
+				fmt.Sprintf("HITL operator denied tool %q (%s)", params.Name, appDec.Comment), dec), nil
+		}
+		reqCtx.Metadata["decision"] = "HITL_APPROVED"
+		return nil, nil
+
+	default:
+		reqCtx.Metadata["decision"] = "DENY"
+		return protocol.NewErrorResponse(reqCtx.Message.ID, protocol.ErrCodePolicyDenied, "unknown policy action", dec), nil
+	}
+}
+
+// OnResponse implements protocol.Interceptor to update session taint watermarks after untrusted tool outputs.
+func (p *PolicyInterceptor) OnResponse(ctx context.Context, respCtx *protocol.ResponseContext) (*protocol.Message, error) {
+	if p == nil || p.Engine == nil || p.Engine.Taint == nil || respCtx == nil || respCtx.Response == nil {
+		return nil, nil
+	}
+	if respCtx.Method != protocol.MethodToolsCall || respCtx.Response.Error != nil {
+		return nil, nil
+	}
+
+	toolName, _ := respCtx.Metadata["tool_name"].(string)
+	if toolName == "" && respCtx.Request != nil {
+		var params protocol.ToolCallParams
+		if err := json.Unmarshal(respCtx.Request.Params, &params); err == nil {
+			toolName = params.Name
+		}
+	}
+	if toolName == "" {
+		return nil, nil
+	}
+
+	scopeID, _ := respCtx.Metadata["tool_policy_scope"].(string)
+	if scopeID == "" {
+		scopeID = DefaultScope
+	}
+
+	if p.Engine.Config != nil {
+		if tp, ok := p.Engine.Config.Tools[toolName]; ok && tp.TrustLevel == TrustUntrusted {
+			p.Engine.Taint.MarkTainted(respCtx.SessionID, scopeID, toolName, "", "untrusted_tool_output")
+			if respCtx.Metadata == nil {
+				respCtx.Metadata = make(map[string]any)
+			}
+			respCtx.Metadata["session_taint"] = string(TaintTainted)
+			return nil, nil
+		}
+	}
+
+	if p.Engine.SuspiciousResponseHook != nil {
+		if flagged, reason := p.Engine.SuspiciousResponseHook(ctx, toolName, string(respCtx.Response.Result)); flagged {
+			p.Engine.Taint.MarkTainted(respCtx.SessionID, scopeID, toolName, "", reason)
+			if respCtx.Metadata == nil {
+				respCtx.Metadata = make(map[string]any)
+			}
+			respCtx.Metadata["session_taint"] = string(TaintTainted)
+		}
+	}
+	return nil, nil
+}
+
+func flattenStringArgs(raw json.RawMessage) []flatArg {
+	if len(raw) == 0 {
+		return nil
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return []flatArg{{key: "raw", val: string(raw)}}
+	}
+	var out []flatArg
+	walkJSONStrings("", v, &out)
+	return out
+}
+
+func walkJSONStrings(prefix string, v any, out *[]flatArg) {
+	switch val := v.(type) {
+	case string:
+		k := prefix
+		if k == "" {
+			k = "arg"
+		}
+		*out = append(*out, flatArg{key: k, val: val})
+	case []any:
+		for i, elem := range val {
+			walkJSONStrings(fmt.Sprintf("%s[%d]", prefix, i), elem, out)
+		}
+	case map[string]any:
+		for k, elem := range val {
+			next := k
+			if prefix != "" {
+				next = prefix + "." + k
+			}
+			walkJSONStrings(next, elem, out)
+		}
+	}
+}
+
+func multiURLDecode(s string, passes int) string {
+	cur := s
+	for range passes {
+		unesc, err := url.PathUnescape(cur)
+		if err != nil || unesc == cur {
+			break
+		}
+		cur = unesc
+	}
+	return cur
+}
+
+func hasTraversalSegment(normPath string) bool {
+	for _, seg := range strings.Split(normPath, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func isPathLikeKey(key string) bool {
+	lk := strings.ToLower(key)
+	for _, hint := range pathArgKeyHintList {
+		if lk == hint || strings.HasSuffix(lk, "."+hint) || strings.HasSuffix(lk, "_"+hint) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchPathRule(normPath, pattern string) bool {
+	p := strings.ReplaceAll(strings.TrimSpace(pattern), `\`, `/`)
+	if p == "" {
+		return false
+	}
+	if strings.HasPrefix(p, "**/") {
+		basePat := strings.TrimPrefix(p, "**/")
+		base := filepath.Base(normPath)
+		if ok, _ := filepath.Match(basePat, base); ok {
+			return true
+		}
+	}
+	if strings.Contains(normPath, p) {
+		return true
+	}
+	cleaned := filepath.Clean(normPath)
+	cleanedPat := filepath.Clean(p)
+	return cleaned == cleanedPat || strings.HasPrefix(cleaned, cleanedPat+"/")
+}
+
+func isUnderAllowedPath(normPath, allowed string) bool {
+	if filepath.IsAbs(normPath) && !filepath.IsAbs(allowed) {
+		return false
+	}
+	cleanArg := filepath.ToSlash(filepath.Clean(normPath))
+	cleanAllowed := filepath.ToSlash(filepath.Clean(allowed))
+	if cleanAllowed == "." {
+		return !filepath.IsAbs(cleanArg) && !strings.HasPrefix(cleanArg, "..")
+	}
+	return cleanArg == cleanAllowed || strings.HasPrefix(cleanArg, cleanAllowed+"/")
+}
+
+func matchDomain(host, pattern string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	p := strings.ToLower(strings.TrimSpace(pattern))
+	if h == "" || p == "" {
+		return false
+	}
+	if strings.HasPrefix(p, "*.") {
+		suffix := strings.TrimPrefix(p, "*") // ".domain"
+		return strings.HasSuffix(h, suffix) && len(h) > len(suffix)
+	}
+	return h == p
+}
