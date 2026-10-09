@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/diveintonull/mcp-guard/internal/lockfile"
+	"github.com/diveintonull/mcp-guard/internal/policy"
 	"github.com/diveintonull/mcp-guard/internal/protocol"
 	"github.com/diveintonull/mcp-guard/internal/trace"
 )
@@ -41,6 +42,8 @@ func main() {
 		err = runScan(os.Args[2:])
 	case "replay":
 		err = runReplay(os.Args[2:])
+	case "approve":
+		err = runApprove(os.Args[2:])
 	case "version", "--version", "-v":
 		fmt.Printf("mcp-guard v%s\n", appVersion)
 		return
@@ -67,6 +70,7 @@ Usage:
   mcp-guard lock    [flags] -- <server-cmd...>
   mcp-guard scan    [flags] [-- <server-cmd...>]
   mcp-guard replay  [flags] [trace_id]
+  mcp-guard approve [flags] [list | <approval_id> --allow|--deny]
   mcp-guard version`)
 }
 
@@ -75,6 +79,9 @@ func runProxy(args []string) error {
 	mode := fs.String("mode", "stdio", "proxy transport mode: stdio or http")
 	serverName := fs.String("server", "", "logical upstream server name")
 	lockPath := fs.String("lock", "", "path to mcp-lock.json")
+	policyPath := fs.String("policy", "", "path to YAML policy file")
+	hitlAddr := fs.String("hitl-addr", "", "optional HTTP listen address for HITL approval queue (e.g. 127.0.0.1:18090)")
+	hitlWebhook := fs.String("hitl-webhook", "", "optional webhook URL for HITL notifications")
 	traceDir := fs.String("trace-dir", "traces", "directory for JSONL/SQLite traces (empty to disable)")
 	traceID := fs.String("trace-id", "", "explicit trace_id override")
 	listenAddr := fs.String("listen", ":8080", "http proxy listen address")
@@ -93,6 +100,15 @@ func runProxy(args []string) error {
 		lf = loaded
 	}
 
+	var polCfg *policy.PolicyConfig
+	if *policyPath != "" {
+		loadedPol, err := policy.LoadConfig(*policyPath)
+		if err != nil {
+			return err
+		}
+		polCfg = loadedPol
+	}
+
 	var rec *trace.Recorder
 	if *traceDir != "" {
 		var err error
@@ -105,12 +121,45 @@ func runProxy(args []string) error {
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	guard := &lockfile.GuardInterceptor{
 		LockFile:      lf,
 		BlockOnPoison: *blockPoison,
 		OnEvent: func(ev lockfile.Event) {
 			logger.Warn("lockfile guard triggered", "server", ev.Server, "decision", ev.Decision, "rule", ev.Rule, "detail", ev.Detail)
 		},
+	}
+
+	var taintTracker *policy.TaintTracker
+	var policyIC *policy.PolicyInterceptor
+	if polCfg != nil {
+		taintTracker = policy.NewTaintTracker()
+		whURL := *hitlWebhook
+		if whURL == "" {
+			whURL = polCfg.Defaults.HITLWebhookURL
+		}
+		approver := policy.NewQueueApprover(polCfg.Defaults.HITLTimeoutDuration, whURL)
+		approver.OnPending = func(req policy.ApprovalRequest) {
+			fmt.Fprintf(os.Stderr, "[HITL PENDING] id=%s tool=%s rule=%s (approve via: mcp-guard approve %s --allow)\n",
+				req.ID, req.Tool, req.Rule, req.ID)
+		}
+		if *hitlAddr != "" {
+			addr := *hitlAddr
+			go func() {
+				if err := approver.StartServer(ctx, addr); err != nil {
+					logger.Warn("hitl server stopped", "error", err)
+				}
+			}()
+		}
+		policyIC = &policy.PolicyInterceptor{
+			Engine: &policy.Engine{
+				Config:   polCfg,
+				Taint:    taintTracker,
+				Approver: approver,
+			},
+		}
 	}
 
 	var traceIC *trace.TraceInterceptor
@@ -123,12 +172,14 @@ func runProxy(args []string) error {
 			Recorder: rec,
 			TraceID:  tid,
 		}
+		if taintTracker != nil {
+			traceIC.TaintLookup = func(sessionID string) string {
+				return string(taintTracker.Level(sessionID))
+			}
+		}
 	}
 
-	chain := protocol.NewChainInterceptor(guard, traceIC)
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	chain := protocol.NewChainInterceptor(guard, policyIC, traceIC)
 
 	switch strings.ToLower(*mode) {
 	case "stdio":
@@ -317,6 +368,57 @@ func runReplay(args []string) error {
 		return nil
 	}
 	return trace.FormatTimeline(records, os.Stdout)
+}
+
+func runApprove(args []string) error {
+	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
+	addr := fs.String("addr", "http://127.0.0.1:18090", "HITL approval server base URL")
+	allow := fs.Bool("allow", false, "approve the pending request")
+	deny := fs.Bool("deny", false, "deny the pending request")
+	comment := fs.String("comment", "", "optional operator comment")
+
+	// Allow positional args (like <approval_id> or "list") before or after flags.
+	var flagArgs, posArgs []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") {
+			flagArgs = append(flagArgs, a)
+			if (a == "--addr" || a == "-addr" || a == "--comment" || a == "-comment") && i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+		} else {
+			posArgs = append(posArgs, a)
+		}
+	}
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	posArgs = append(posArgs, fs.Args()...)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if len(posArgs) == 0 || posArgs[0] == "list" {
+		reqs, err := policy.ListRemoteApprovals(ctx, *addr)
+		if err != nil {
+			return err
+		}
+		if len(reqs) == 0 {
+			fmt.Println("No pending HITL approvals.")
+			return nil
+		}
+		for _, req := range reqs {
+			fmt.Printf("%s | server=%s tool=%s taint=%s rule=%s args=%s\n",
+				req.ID, req.Server, req.Tool, req.Taint, req.Rule, string(req.Args))
+		}
+		return nil
+	}
+
+	if *allow == *deny {
+		return errors.New("specify exactly one of --allow or --deny")
+	}
+	return policy.DecideRemoteApproval(ctx, *addr, posArgs[0], *allow, *comment)
 }
 
 func fetchUpstreamTools(ctx context.Context, mode, serverName, upstreamURL string, cmdArgs []string) ([]protocol.Tool, string, error) {
