@@ -22,6 +22,7 @@ import (
 	"github.com/diveintonull/mcp-guard/internal/policy"
 	"github.com/diveintonull/mcp-guard/internal/protocol"
 	"github.com/diveintonull/mcp-guard/internal/trace"
+	"github.com/diveintonull/mcp-guard/internal/vault"
 )
 
 const appVersion = "0.1.0"
@@ -162,6 +163,17 @@ func runProxy(args []string) error {
 		}
 	}
 
+	var broker *vault.Broker
+	if polCfg != nil {
+		broker = vault.NewBroker(polCfg.Secrets, nil)
+	} else {
+		broker = vault.NewBroker(policy.SecretsConfig{RedactInResponse: true}, nil)
+	}
+	redactionIC := &vault.RedactionInterceptor{
+		Broker:  broker,
+		Enabled: polCfg == nil || polCfg.Secrets.RedactInResponse,
+	}
+
 	var traceIC *trace.TraceInterceptor
 	if rec != nil {
 		tid := *traceID
@@ -179,7 +191,7 @@ func runProxy(args []string) error {
 		}
 	}
 
-	chain := protocol.NewChainInterceptor(guard, policyIC, traceIC)
+	chain := protocol.NewChainInterceptor(guard, policyIC, redactionIC, traceIC)
 
 	switch strings.ToLower(*mode) {
 	case "stdio":
@@ -191,10 +203,15 @@ func runProxy(args []string) error {
 		if srv == "" {
 			srv = cmdArgs[0]
 		}
+		childEnv, err := broker.StdioEnv(srv, os.Environ())
+		if err != nil {
+			return err
+		}
 		proxy, err := protocol.NewStdioProxy(protocol.StdioProxyConfig{
 			ServerName:  srv,
 			Command:     cmdArgs[0],
 			Args:        cmdArgs[1:],
+			Env:         childEnv,
 			Interceptor: chain,
 			Stderr:      os.Stderr,
 			Logger:      logger,
@@ -217,7 +234,12 @@ func runProxy(args []string) error {
 			UpstreamURL: *upstreamURL,
 			ListenAddr:  *listenAddr,
 			Interceptor: chain,
-			Logger:      logger,
+			HeaderInjector: func(server string, h http.Header) {
+				if injErr := broker.InjectHTTPHeaders(server, h); injErr != nil {
+					logger.Warn("vault header injection failed", "server", server, "error", injErr)
+				}
+			},
+			Logger: logger,
 		})
 		if err != nil {
 			return err
