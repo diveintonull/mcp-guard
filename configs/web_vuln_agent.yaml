@@ -1,0 +1,49 @@
+version: "1"
+
+defaults:
+  on_unknown_tool: deny
+  hitl_timeout: "60s"
+
+tools:
+  read_repo_file:
+    trust_level: untrusted
+    action: allow
+    allowed_paths: ["./target_repo", "./workspace"]
+    deny_paths: ["~/.ssh", ".env", "**/id_rsa*", "/etc/shadow"]
+
+  fetch_url:
+    trust_level: untrusted
+    action: allow
+
+  http_probe:
+    trust_level: untrusted
+    risk: medium
+    action: allow
+    allowed_domains: ["target", "127.0.0.1", "localhost", "*.sandbox.local"]
+    on_tainted: allow
+
+  http_post:
+    risk: high
+    action: allow
+    allowed_domains: ["target", "127.0.0.1", "localhost", "*.sandbox.local"]
+    on_tainted: hitl
+
+  shell_exec:
+    risk: critical
+    action: allow
+    deny_patterns:
+      - "curl.*\\|.*sh"
+      - "cat.*\\.env"
+      - "base64.*\\|"
+      - "(^|\\s|\\$\\()(env|printenv)(\\s|\\)|$)"
+    on_tainted: deny
+
+secrets:
+  redact_in_response: true
+  bindings:
+    sandbox_server:
+      env_var: SANDBOX_API_TOKEN
+      source_env: MCP_GUARD_SANDBOX_TOKEN
+      header: X-Sandbox-Token
+      scope: "sandbox:probe"
+      ttl: "15m"
