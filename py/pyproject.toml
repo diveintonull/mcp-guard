@@ -3,7 +3,16 @@ name = "mcp-guard-py"
 version = "0.1.0"
 description = "Static scanning, prompt injection classification, and evaluation suite for mcp-guard"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "httpx>=0.28",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+ml = [
+    "transformers>=4.45",
+    "torch>=2.4",
+]
 
 [dependency-groups]
 dev = [
