@@ -83,6 +83,7 @@ func runProxy(args []string) error {
 	policyPath := fs.String("policy", "", "path to YAML policy file")
 	hitlAddr := fs.String("hitl-addr", "", "optional HTTP listen address for HITL approval queue (e.g. 127.0.0.1:18090)")
 	hitlWebhook := fs.String("hitl-webhook", "", "optional webhook URL for HITL notifications")
+	classifierURL := fs.String("classifier-url", "", "optional prompt-injection classifier HTTP base URL")
 	traceDir := fs.String("trace-dir", "traces", "directory for JSONL/SQLite traces (empty to disable)")
 	traceID := fs.String("trace-id", "", "explicit trace_id override")
 	listenAddr := fs.String("listen", ":8080", "http proxy listen address")
@@ -154,11 +155,20 @@ func runProxy(args []string) error {
 				}
 			}()
 		}
+		clfURL := *classifierURL
+		if clfURL == "" {
+			clfURL = polCfg.Defaults.ClassifierURL
+		}
+		var clfHook func(context.Context, string, string) (bool, string)
+		if clfURL != "" {
+			clfHook = policy.NewClassifierClient(clfURL).CheckResponse
+		}
 		policyIC = &policy.PolicyInterceptor{
 			Engine: &policy.Engine{
-				Config:   polCfg,
-				Taint:    taintTracker,
-				Approver: approver,
+				Config:                 polCfg,
+				Taint:                  taintTracker,
+				Approver:               approver,
+				SuspiciousResponseHook: clfHook,
 			},
 		}
 	}
