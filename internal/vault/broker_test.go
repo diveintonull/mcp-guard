@@ -3,6 +3,7 @@ package vault
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"slices"
@@ -125,15 +126,16 @@ func TestBrokerRedactionAndInterceptor(t *testing.T) {
 		}
 	}
 
-	// Also verify error message redaction (error reflection protection)
+	// Also verify error message redaction (error reflection protection: plaintext & hex)
+	hexSecret := hex.EncodeToString([]byte(vaultVal))
 	errRespCtx := &protocol.ResponseContext{
 		Server:   "sandbox",
 		Method:   protocol.MethodToolsCall,
-		Response: protocol.NewErrorResponse(json.RawMessage("2"), -32000, "auth failed using token "+vaultVal, nil),
+		Response: protocol.NewErrorResponse(json.RawMessage("2"), -32000, "auth failed using token "+vaultVal+" hex="+hexSecret, nil),
 		Metadata: map[string]any{},
 	}
 	errOverride, err := ic.OnResponse(context.Background(), errRespCtx)
-	if err != nil || errOverride == nil || strings.Contains(errOverride.Error.Message, vaultVal) {
+	if err != nil || errOverride == nil || strings.Contains(errOverride.Error.Message, vaultVal) || strings.Contains(errOverride.Error.Message, hexSecret) {
 		t.Fatalf("expected error message secret redacted, got %+v err=%v", errOverride, err)
 	}
 }

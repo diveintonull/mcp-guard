@@ -122,7 +122,6 @@ func (p *StdioProxy) Run(ctx context.Context, clientIn io.Reader, clientOut io.W
 	}()
 
 	wg.Wait()
-	cancel()
 	waitErr := cmd.Wait()
 
 	close(errCh)

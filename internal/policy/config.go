@@ -45,17 +45,19 @@ type DefaultsConfig struct {
 
 // ToolPolicy configures trust level, taint behavior, and argument validation for a tool.
 type ToolPolicy struct {
-	TrustLevel     TrustLevel `yaml:"trust_level"`
-	Risk           string     `yaml:"risk"`
-	Action         Action     `yaml:"action"`
-	OnTainted      Action     `yaml:"on_tainted"`
-	AllowedDomains []string   `yaml:"allowed_domains"`
-	DeniedDomains  []string   `yaml:"denied_domains"`
-	AllowedPaths   []string   `yaml:"allowed_paths"`
-	DenyPaths      []string   `yaml:"deny_paths"`
-	DenyPatterns   []string   `yaml:"deny_patterns"`
-	AllowPatterns  []string   `yaml:"allow_patterns"`
-	MaxArgLength   int        `yaml:"max_arg_length"`
+	TrustLevel            TrustLevel `yaml:"trust_level"`
+	Risk                  string     `yaml:"risk"`
+	Action                Action     `yaml:"action"`
+	OnTainted             Action     `yaml:"on_tainted"`
+	AllowedDomains        []string   `yaml:"allowed_domains"`
+	DeniedDomains         []string   `yaml:"denied_domains"`
+	AllowedPaths          []string   `yaml:"allowed_paths"`
+	DenyPaths             []string   `yaml:"deny_paths"`
+	DenyPatterns          []string   `yaml:"deny_patterns"`
+	AllowPatterns         []string   `yaml:"allow_patterns"`
+	MaxArgLength          int        `yaml:"max_arg_length"`
+	AllowTaintedQueryParams bool     `yaml:"allow_tainted_query_params"`
+	MaxTaintedCalls       int        `yaml:"max_tainted_calls"`
 
 	compiledDenyPatterns  []*regexp.Regexp
 	compiledAllowPatterns []*regexp.Regexp

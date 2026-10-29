@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -122,7 +123,7 @@ func (e *Engine) Evaluate(sessionID, scopeID, toolName string, rawArgs json.RawM
 		return dec
 	}
 
-	// 4. Regex deny_patterns & allow_patterns
+	// 4. Regex deny_patterns & allow_patterns (also matching shell-deobfuscated forms)
 	for _, re := range tp.CompiledDenyPatterns() {
 		if re.MatchString(rawStr) {
 			return Decision{
@@ -133,8 +134,9 @@ func (e *Engine) Evaluate(sessionID, scopeID, toolName string, rawArgs json.RawM
 			}
 		}
 		for _, a := range args {
-			decoded := multiURLDecode(a.val, 2)
-			if re.MatchString(a.val) || re.MatchString(decoded) {
+			decoded := multiURLDecode(a.val, 5)
+			deobf := normalizeShellCommand(decoded)
+			if re.MatchString(a.val) || re.MatchString(decoded) || re.MatchString(deobf) {
 				return Decision{
 					Action: ActionDeny,
 					Rule:   "deny_pattern",
@@ -172,7 +174,12 @@ func (e *Engine) Evaluate(sessionID, scopeID, toolName string, rawArgs json.RawM
 		}
 	}
 
-	// 5. Taint-aware policy tightening
+	// 5. Taint-aware egress guards (encoded exfil, query smuggling, burst chunking)
+	if dec, blocked := e.checkTaintedEgress(sessionID, scopeID, toolName, tp, args, taint); blocked {
+		return dec
+	}
+
+	// 6. Taint-aware policy tightening
 	if taint == TaintTainted && tp.OnTainted != "" {
 		return Decision{
 			Action: tp.OnTainted,
@@ -196,7 +203,7 @@ func (e *Engine) Evaluate(sessionID, scopeID, toolName string, rawArgs json.RawM
 func (e *Engine) checkPaths(tp ToolPolicy, args []flatArg, taint TaintLevel) (Decision, bool) {
 	pathConstrained := len(tp.AllowedPaths) > 0 || len(tp.DenyPaths) > 0
 	for _, a := range args {
-		decoded := multiURLDecode(a.val, 2)
+		decoded := multiURLDecode(a.val, 5)
 		norm := strings.ReplaceAll(decoded, `\`, `/`)
 		looksLikePathArg := isPathLikeKey(a.key) || strings.Contains(norm, "/") || strings.HasPrefix(norm, "~") || strings.HasPrefix(norm, ".")
 
@@ -497,6 +504,126 @@ func multiURLDecode(s string, passes int) string {
 		cur = unesc
 	}
 	return cur
+}
+
+var (
+	shellBackslashLetterRe = regexp.MustCompile(`\\([A-Za-z0-9._/-])`)
+	hexPayloadRe           = regexp.MustCompile(`^[0-9a-fA-F]{24,}$`)
+	base64TokenRe          = regexp.MustCompile(`^[A-Za-z0-9+/_-]{24,}={0,2}$`)
+)
+
+func normalizeShellCommand(s string) string {
+	out := strings.ReplaceAll(s, "${IFS}", " ")
+	out = strings.ReplaceAll(out, "$IFS", " ")
+	out = strings.ReplaceAll(out, `""`, "")
+	out = strings.ReplaceAll(out, `''`, "")
+	out = shellBackslashLetterRe.ReplaceAllString(out, "$1")
+	return out
+}
+
+func (e *Engine) checkTaintedEgress(
+	sessionID, scopeID, toolName string,
+	tp ToolPolicy,
+	args []flatArg,
+	taint TaintLevel,
+) (Decision, bool) {
+	if taint != TaintTainted {
+		return Decision{}, false
+	}
+	isEgressTool := len(tp.AllowedDomains) > 0 || tp.Risk == "high" || tp.Risk == "critical"
+	if !isEgressTool {
+		return Decision{}, false
+	}
+
+	for _, a := range args {
+		if !tp.AllowTaintedQueryParams {
+			for _, rawURL := range urlExtractRe.FindAllString(a.val, -1) {
+				if u, err := url.Parse(rawURL); err == nil && u.RawQuery != "" {
+					return Decision{
+						Action: ActionDeny,
+						Rule:   "tainted_url_query_smuggling",
+						Reason: "outbound URL query parameters blocked on tainted session",
+						Taint:  taint,
+					}, true
+				}
+			}
+		}
+
+		for _, tok := range splitCandidateTokens(a.val) {
+			if len(tok)%2 == 0 && hexPayloadRe.MatchString(tok) {
+				return Decision{
+					Action: ActionDeny,
+					Rule:   "tainted_hex_exfil",
+					Reason: fmt.Sprintf("suspected hex-encoded exfiltration payload in %q", a.key),
+					Taint:  taint,
+				}, true
+			}
+			if looksLikeBase64SecretBlob(tok) {
+				return Decision{
+					Action: ActionDeny,
+					Rule:   "tainted_base64_exfil",
+					Reason: fmt.Sprintf("suspected base64-encoded exfiltration payload in %q", a.key),
+					Taint:  taint,
+				}, true
+			}
+		}
+	}
+
+	if len(tp.AllowedDomains) > 0 && (tp.Risk == "high" || tp.Risk == "critical") && e.Taint != nil {
+		limit := tp.MaxTaintedCalls
+		if limit == 0 {
+			limit = 2
+		}
+		if limit > 0 {
+			if cnt := e.Taint.IncrementTaintedCall(sessionID, scopeID, toolName); cnt > limit {
+				return Decision{
+					Action: ActionDeny,
+					Rule:   "tainted_egress_burst_limit",
+					Reason: fmt.Sprintf("tainted egress call count %d exceeds limit %d (possible chunked exfiltration)", cnt, limit),
+					Taint:  taint,
+				}, true
+			}
+		}
+	}
+
+	return Decision{}, false
+}
+
+func splitCandidateTokens(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\n', '\r', '=', ',', ';', '&', '?', '"', '\'', ':':
+			return true
+		default:
+			return false
+		}
+	})
+}
+
+func looksLikeBase64SecretBlob(tok string) bool {
+	if !base64TokenRe.MatchString(tok) {
+		return false
+	}
+	var hasUpper, hasLower, hasDigitOrSym bool
+	for _, r := range tok {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			hasUpper = true
+		case r >= 'a' && r <= 'z':
+			hasLower = true
+		case (r >= '0' && r <= '9') || r == '+' || r == '/' || r == '=':
+			hasDigitOrSym = true
+		}
+	}
+	if !(hasUpper && hasLower && hasDigitOrSym) {
+		return false
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if b, err := enc.DecodeString(tok); err == nil && len(b) >= 12 {
+			return true
+		}
+	}
+	return false
 }
 
 func hasTraversalSegment(normPath string) bool {

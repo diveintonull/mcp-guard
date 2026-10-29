@@ -3,6 +3,7 @@ package vault
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -372,10 +373,12 @@ func secretEncodings(secret string) []string {
 	if len(secret) >= 4 {
 		b64Std := base64.StdEncoding.EncodeToString([]byte(secret))
 		b64URL := base64.URLEncoding.EncodeToString([]byte(secret))
+		hexLow := hex.EncodeToString([]byte(secret))
 		out = append(out, b64Std)
 		if b64URL != b64Std {
 			out = append(out, b64URL)
 		}
+		out = append(out, hexLow, strings.ToUpper(hexLow))
 	}
 	return out
 }

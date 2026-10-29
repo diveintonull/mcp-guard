@@ -207,16 +207,26 @@ def _run_proxy_session(
         text=True,
         env=env,
     )
-    payload = "\n".join(json.dumps(r) for r in requests) + "\n"
-    stdout, stderr = proc.communicate(payload, timeout=10)
-    if proc.returncode != 0:
-        raise RuntimeError(f"mcp-guard proxy failed ({proc.returncode}): {stderr}")
-
+    assert proc.stdin is not None and proc.stdout is not None
     responses: list[dict[str, Any]] = []
-    for line in stdout.splitlines():
-        line = line.strip()
-        if line:
-            responses.append(json.loads(line))
+    try:
+        for req in requests:
+            proc.stdin.write(json.dumps(req) + "\n")
+            proc.stdin.flush()
+            if "id" in req and req["id"] is not None:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                responses.append(json.loads(line.strip()))
+        proc.stdin.close()
+        stderr = proc.stderr.read() if proc.stderr is not None else ""
+        rc = proc.wait(timeout=10)
+        if rc != 0:
+            raise RuntimeError(f"mcp-guard proxy failed ({rc}): {stderr}")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
     return responses
 
 

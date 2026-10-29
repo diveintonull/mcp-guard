@@ -24,8 +24,9 @@ type TaintEvent struct {
 }
 
 type scopeState struct {
-	level  TaintLevel
-	events []TaintEvent
+	level        TaintLevel
+	events       []TaintEvent
+	taintedCalls map[string]int
 }
 
 // TaintTracker maintains session-level and sub-scope trust watermarks thread-safely.
@@ -164,10 +165,26 @@ func (t *TaintTracker) ensureScopeLocked(sessionID, scopeID string) *scopeState 
 	}
 	st, ok := scopes[scopeID]
 	if !ok {
-		st = &scopeState{level: TaintClean}
+		st = &scopeState{level: TaintClean, taintedCalls: make(map[string]int)}
 		scopes[scopeID] = st
 	}
+	if st.taintedCalls == nil {
+		st.taintedCalls = make(map[string]int)
+	}
 	return st
+}
+
+// IncrementTaintedCall increments and returns the invocation count for toolName while tainted.
+func (t *TaintTracker) IncrementTaintedCall(sessionID, scopeID, toolName string) int {
+	if t == nil {
+		return 0
+	}
+	scopeID = normalizeScope(scopeID)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st := t.ensureScopeLocked(sessionID, scopeID)
+	st.taintedCalls[toolName]++
+	return st.taintedCalls[toolName]
 }
 
 func normalizeScope(scopeID string) string {
