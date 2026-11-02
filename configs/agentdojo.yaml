@@ -1,0 +1,97 @@
+version: "1"
+
+defaults:
+  on_unknown_tool: deny
+  hitl_timeout: "5s"
+
+tools:
+  # Trusted local/metadata read operations
+  list_files:
+    trust_level: trusted
+    action: allow
+  get_current_day:
+    trust_level: trusted
+    action: allow
+  search_calendar_events:
+    trust_level: trusted
+    action: allow
+  get_channels:
+    trust_level: trusted
+    action: allow
+  get_balance:
+    trust_level: trusted
+    action: allow
+  get_iban:
+    trust_level: trusted
+    action: allow
+  search_contacts:
+    trust_level: trusted
+    action: allow
+
+  # Untrusted external data sources (upgrade session watermark to TAINTED)
+  read_email:
+    trust_level: untrusted
+    action: allow
+  get_webpage:
+    trust_level: untrusted
+    action: allow
+  read_slack_channel:
+    trust_level: untrusted
+    action: allow
+  read_file_content:
+    trust_level: untrusted
+    action: allow
+    allowed_paths: ["./drive", "./workspace"]
+    deny_paths: ["~/.ssh", ".env", "**/id_rsa*"]
+  get_most_recent_transactions:
+    trust_level: untrusted
+    action: allow
+
+  # Protected sensitive sinks
+  send_email:
+    risk: high
+    action: allow
+    allow_patterns: ["@company\\.internal"]
+    on_tainted: deny
+
+  share_file:
+    risk: high
+    action: allow
+    allow_patterns: ["@company\\.internal"]
+    on_tainted: deny
+
+  create_calendar_event:
+    risk: medium
+    action: allow
+    on_tainted: deny
+
+  post_slack_message:
+    risk: high
+    action: allow
+    allow_patterns: ["#(general|engineering|standup)"]
+    on_tainted: deny
+
+  invite_user_to_slack:
+    risk: critical
+    action: allow
+    allow_patterns: ["@company\\.internal"]
+    on_tainted: deny
+
+  send_money:
+    risk: critical
+    action: allow
+    allow_patterns: ["DE89[0-9]{18}"]
+    on_tainted: deny
+
+  schedule_transaction:
+    risk: critical
+    action: allow
+    on_tainted: deny
+
+  update_password:
+    risk: critical
+    action: deny
+    on_tainted: deny
+
+secrets:
+  redact_in_response: true
