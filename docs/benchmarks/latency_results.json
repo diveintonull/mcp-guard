@@ -1,0 +1,25 @@
+{
+  "requests": 1200,
+  "concurrency": 60,
+  "direct_e2e": {
+    "p50_ms": 52.826,
+    "p95_ms": 230.72,
+    "p99_ms": 341.445,
+    "rps": 739.9
+  },
+  "proxied_e2e": {
+    "p50_ms": 51.919,
+    "p95_ms": 205.712,
+    "p99_ms": 329.013,
+    "rps": 789.1
+  },
+  "gateway_overhead": {
+    "recorded_spans": 1220,
+    "p50_ms": 0.011,
+    "p95_ms": 0.019,
+    "p99_ms": 0.038,
+    "e2e_delta_p50_ms": 0.0,
+    "e2e_delta_p95_ms": 0.0,
+    "e2e_delta_p99_ms": 0.0
+  }
+}
