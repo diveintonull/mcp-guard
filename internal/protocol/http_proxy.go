@@ -52,7 +52,16 @@ func NewHTTPProxy(cfg HTTPProxyConfig) (*HTTPProxy, error) {
 	}
 	client := cfg.Client
 	if client == nil {
-		client = &http.Client{Timeout: 0} // Do not time out long-lived SSE streams
+		transport := &http.Transport{
+			MaxIdleConns:        512,
+			MaxIdleConnsPerHost: 512,
+			IdleConnTimeout:     90 * time.Second,
+			DisableCompression:  true,
+		}
+		client = &http.Client{
+			Timeout:   0, // Do not time out long-lived SSE streams
+			Transport: transport,
+		}
 	}
 	ic := cfg.Interceptor
 	if ic == nil {

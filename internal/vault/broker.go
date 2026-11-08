@@ -37,6 +37,7 @@ var builtinSecretRules = []secretRule{
 type resolvedBinding struct {
 	cfg      policy.SecretBinding
 	value    string
+	encoded  []string
 	issuedAt time.Time
 }
 
@@ -68,9 +69,14 @@ func NewBroker(cfg policy.SecretsConfig, envLookup func(string) (string, bool)) 
 	}
 	for server, sb := range cfg.Bindings {
 		val := resolveBindingValue(sb, envLookup)
+		var enc []string
+		if val != "" {
+			enc = secretEncodings(val)
+		}
 		b.bindings[server] = resolvedBinding{
 			cfg:      sb,
 			value:    val,
+			encoded:  enc,
 			issuedAt: nowFn().UTC(),
 		}
 	}
@@ -101,6 +107,7 @@ func (b *Broker) Refresh(server string, envLookup func(string) (string, bool)) b
 	if envLookup != nil {
 		if v := resolveBindingValue(rb.cfg, envLookup); v != "" {
 			rb.value = v
+			rb.encoded = secretEncodings(v)
 		}
 	}
 	rb.issuedAt = b.now().UTC()
@@ -189,7 +196,7 @@ func (b *Broker) Redact(text string) (string, []string) {
 			if rb.value == "" {
 				continue
 			}
-			for _, candidate := range secretEncodings(rb.value) {
+			for _, candidate := range rb.encoded {
 				if strings.Contains(out, candidate) {
 					out = strings.ReplaceAll(out, candidate, "[REDACTED:vault_secret]")
 					foundSet["vault_secret"] = true

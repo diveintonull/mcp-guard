@@ -8,6 +8,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"sync"
 )
 
 const JSONRPCVersion = "2.0"
@@ -145,6 +146,12 @@ func DecodeMessage(data []byte) (*Message, error) {
 	return &msg, nil
 }
 
+var encodeBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 512))
+	},
+}
+
 // EncodeMessage serializes a JSON-RPC 2.0 message without HTML escaping or trailing newline.
 func EncodeMessage(msg *Message) ([]byte, error) {
 	if msg == nil {
@@ -154,13 +161,19 @@ func EncodeMessage(msg *Message) ([]byte, error) {
 	if cp.JSONRPC == "" {
 		cp.JSONRPC = JSONRPCVersion
 	}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
+	buf := encodeBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	enc := json.NewEncoder(buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(&cp); err != nil {
+		encodeBufPool.Put(buf)
 		return nil, fmt.Errorf("encode json-rpc message: %w", err)
 	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+	trimmed := bytes.TrimRight(buf.Bytes(), "\n")
+	out := make([]byte, len(trimmed))
+	copy(out, trimmed)
+	encodeBufPool.Put(buf)
+	return out, nil
 }
 
 // NewErrorResponse constructs a JSON-RPC 2.0 error response bound to id.

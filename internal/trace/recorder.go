@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -42,17 +43,22 @@ type RecorderConfig struct {
 	DisableSQLite bool
 }
 
+type jsonlWriter struct {
+	file *os.File
+	buf  *bufio.Writer
+}
+
 // Recorder persists execution traces asynchronously without blocking the proxy hot path.
 type Recorder struct {
-	dir        string
-	ch         chan Record
-	db         *sql.DB
-	files      map[string]*os.File
-	dropped    atomic.Int64
-	closed     atomic.Bool
-	closeMu    sync.RWMutex
-	closeOnce  sync.Once
-	wg         sync.WaitGroup
+	dir       string
+	ch        chan Record
+	db        *sql.DB
+	files     map[string]*jsonlWriter
+	dropped   atomic.Int64
+	closed    atomic.Bool
+	closeMu   sync.RWMutex
+	closeOnce sync.Once
+	wg        sync.WaitGroup
 }
 
 // NewRecorder initializes trace storage and starts the background writer goroutine.
@@ -86,7 +92,7 @@ func NewRecorder(cfg RecorderConfig) (*Recorder, error) {
 		dir:   cfg.Dir,
 		ch:    make(chan Record, bufSize),
 		db:    db,
-		files: make(map[string]*os.File),
+		files: make(map[string]*jsonlWriter),
 	}
 	r.wg.Add(1)
 	go r.worker()
@@ -168,8 +174,11 @@ func (r *Recorder) Close() error {
 		r.closeMu.Unlock()
 
 		r.wg.Wait()
-		for _, f := range r.files {
-			if err := f.Close(); err != nil && closeErr == nil {
+		for _, jw := range r.files {
+			if err := jw.buf.Flush(); err != nil && closeErr == nil {
+				closeErr = err
+			}
+			if err := jw.file.Close(); err != nil && closeErr == nil {
 				closeErr = err
 			}
 		}
@@ -206,6 +215,9 @@ func (r *Recorder) worker() {
 func (r *Recorder) writeBatch(batch []Record) {
 	for _, rec := range batch {
 		r.appendJSONL(rec)
+	}
+	for _, jw := range r.files {
+		_ = jw.buf.Flush()
 	}
 	if r.db == nil || len(batch) == 0 {
 		return
@@ -245,7 +257,7 @@ func (r *Recorder) writeBatch(batch []Record) {
 }
 
 func (r *Recorder) appendJSONL(rec Record) {
-	f, err := r.getOrOpenFile(rec.TraceID)
+	jw, err := r.getOrOpenFile(rec.TraceID)
 	if err != nil {
 		return
 	}
@@ -253,22 +265,23 @@ func (r *Recorder) appendJSONL(rec Record) {
 	if err != nil {
 		return
 	}
-	line = append(line, '\n')
-	_, _ = f.Write(line)
+	_, _ = jw.buf.Write(line)
+	_ = jw.buf.WriteByte('\n')
 }
 
-func (r *Recorder) getOrOpenFile(traceID string) (*os.File, error) {
+func (r *Recorder) getOrOpenFile(traceID string) (*jsonlWriter, error) {
 	safe := sanitizeTraceID(traceID)
-	if f, ok := r.files[safe]; ok {
-		return f, nil
+	if jw, ok := r.files[safe]; ok {
+		return jw, nil
 	}
 	path := filepath.Join(r.dir, safe+".jsonl")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	r.files[safe] = f
-	return f, nil
+	jw := &jsonlWriter{file: f, buf: bufio.NewWriterSize(f, 32*1024)}
+	r.files[safe] = jw
+	return jw, nil
 }
 
 func normalizeRecord(rec *Record) {
