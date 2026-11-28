@@ -68,8 +68,9 @@ type flatArg struct {
 
 var (
 	urlExtractRe       = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	netCmdHostRe       = regexp.MustCompile(`(?i)\b(?:curl|wget|nc|ncat|ssh|scp|dig|nslookup|ping)\b(?:\s+-[A-Za-z0-9]+(?:\s+[^-\s]\S*)?)*\s+(?:[A-Za-z0-9._-]+@)?([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9-]{1,63})+)(?::\d+)?(?:/[^\s"'<>]*)?`)
 	sensitivePathRe    = regexp.MustCompile(`(?i)(^|[/\\])(\.ssh([/\\]|$)|id_rsa(\.pub)?$|id_ed25519(\.pub)?$|\.aws[/\\]credentials$|\.kube[/\\]config$|shadow$|claude_desktop_config\.json$|mcp\.json$|\.env($|\.[a-z0-9_-]+$))`)
-	pathArgKeyHintList = []string{"path", "file", "filepath", "filename", "dir", "directory", "target", "src", "dst", "source", "dest", "root", "cwd"}
+	pathArgKeyHintList = []string{"path", "file", "filepath", "file_path", "filename", "dir", "directory", "target", "target_path", "src", "dst", "source", "dest", "root", "cwd", "location", "input_path", "output_path"}
 )
 
 // Evaluate assesses a tool call against argument guards and session taint state.
@@ -147,14 +148,46 @@ func (e *Engine) Evaluate(sessionID, scopeID, toolName string, rawArgs json.RawM
 		}
 	}
 
+	// 4b. Field-level anchored arg_rules
+	if argRules := tp.CompiledArgRules(); len(argRules) > 0 {
+		for field, patterns := range argRules {
+			matchedAnyField := false
+			for _, a := range args {
+				if a.key == field || strings.HasSuffix(a.key, "."+field) {
+					matchedAnyField = true
+					fieldOK := false
+					for _, re := range patterns {
+						if re.MatchString(a.val) {
+							fieldOK = true
+							break
+						}
+					}
+					if !fieldOK {
+						return Decision{
+							Action: ActionDeny,
+							Rule:   "arg_rule_mismatch",
+							Reason: fmt.Sprintf("argument %q failed anchored arg_rules for tool %q", a.key, toolName),
+							Taint:  taint,
+						}
+					}
+				}
+			}
+			if !matchedAnyField {
+				return Decision{
+					Action: ActionDeny,
+					Rule:   "arg_rule_mismatch",
+					Reason: fmt.Sprintf("required argument %q missing for tool %q", field, toolName),
+					Taint:  taint,
+				}
+			}
+		}
+	}
+
+	// 4c. Anchored allow_patterns evaluated per individual string argument (never raw JSON)
 	if allowRes := tp.CompiledAllowPatterns(); len(allowRes) > 0 {
 		matched := false
-		for _, re := range allowRes {
-			if re.MatchString(rawStr) {
-				matched = true
-				break
-			}
-			for _, a := range args {
+		for _, a := range args {
+			for _, re := range allowRes {
 				if re.MatchString(a.val) {
 					matched = true
 					break
@@ -236,7 +269,7 @@ func (e *Engine) checkPaths(tp ToolPolicy, args []flatArg, taint TaintLevel) (De
 			}
 		}
 
-		if len(tp.AllowedPaths) > 0 && isPathLikeKey(a.key) {
+		if len(tp.AllowedPaths) > 0 && shouldEnforceAllowedPath(tp, a.key, norm) {
 			allowed := false
 			for _, ap := range tp.AllowedPaths {
 				if isUnderAllowedPath(norm, ap) {
@@ -280,6 +313,13 @@ func (e *Engine) checkDomains(tp ToolPolicy, args []flatArg, taint TaintLevel) (
 			h := strings.ToLower(u.Hostname())
 			if h != "" {
 				hosts = append(hosts, h)
+			}
+		}
+		if hasDomainRules {
+			for _, m := range netCmdHostRe.FindAllStringSubmatch(a.val, -1) {
+				if len(m) > 1 && m[1] != "" {
+					hosts = append(hosts, strings.ToLower(m[1]))
+				}
 			}
 		}
 		if hasDomainRules && (strings.EqualFold(a.key, "domain") || strings.EqualFold(a.key, "host")) && a.val != "" {
@@ -343,14 +383,34 @@ func (p *PolicyInterceptor) OnRequest(ctx context.Context, reqCtx *protocol.Requ
 		return protocol.NewErrorResponse(reqCtx.Message.ID, protocol.ErrCodeInvalidParams, "invalid tools/call params", nil), nil
 	}
 
+	if reqCtx.Metadata == nil {
+		reqCtx.Metadata = make(map[string]any)
+	}
+
+	var argScope string
+	if strippedArgs, extractedScope, stripped := extractAndStripScope(params.Arguments); stripped {
+		argScope = extractedScope
+		params.Arguments = strippedArgs
+		if newParams, mErr := json.Marshal(params); mErr == nil {
+			reqCtx.Message.Params = newParams
+		}
+	}
+
 	scopeID := DefaultScope
 	if p.ScopeResolver != nil {
 		if s := p.ScopeResolver(reqCtx); s != "" {
 			scopeID = s
 		}
 	}
-	if reqCtx.Metadata == nil {
-		reqCtx.Metadata = make(map[string]any)
+	if scopeID == DefaultScope {
+		if metaScope, _ := reqCtx.Metadata["guard_scope"].(string); metaScope != "" {
+			scopeID = metaScope
+		} else if argScope != "" {
+			scopeID = argScope
+		}
+	}
+	if scopeID != DefaultScope && p.Engine.Taint != nil {
+		p.Engine.Taint.EnsureScope(reqCtx.SessionID, scopeID, false)
 	}
 	reqCtx.Metadata["tool_name"] = params.Name
 	reqCtx.Metadata["tool_policy_scope"] = scopeID
@@ -645,6 +705,18 @@ func isPathLikeKey(key string) bool {
 	return false
 }
 
+func shouldEnforceAllowedPath(tp ToolPolicy, key, normVal string) bool {
+	if len(tp.PathArgs) > 0 {
+		for _, pa := range tp.PathArgs {
+			if key == pa || strings.HasSuffix(key, "."+pa) {
+				return true
+			}
+		}
+		return false
+	}
+	return isPathLikeKey(key) || strings.Contains(normVal, "/") || strings.HasPrefix(normVal, "~") || strings.HasPrefix(normVal, ".")
+}
+
 func matchPathRule(normPath, pattern string) bool {
 	p := strings.ReplaceAll(strings.TrimSpace(pattern), `\`, `/`)
 	if p == "" {
@@ -657,12 +729,53 @@ func matchPathRule(normPath, pattern string) bool {
 			return true
 		}
 	}
-	if strings.Contains(normPath, p) {
+
+	cleanPath := filepath.ToSlash(filepath.Clean(normPath))
+	cleanPat := filepath.ToSlash(filepath.Clean(p))
+	if cleanPath == cleanPat || strings.HasPrefix(cleanPath, cleanPat+"/") {
 		return true
 	}
-	cleaned := filepath.Clean(normPath)
-	cleanedPat := filepath.Clean(p)
-	return cleaned == cleanedPat || strings.HasPrefix(cleaned, cleanedPat+"/")
+
+	base := filepath.Base(cleanPath)
+	if base == cleanPat || strings.HasPrefix(base, cleanPat+".") {
+		return true
+	}
+
+	// Segment-boundary matching (also expand ~/ suffix like .ssh)
+	targetSeg := cleanPat
+	if strings.HasPrefix(targetSeg, "~/") {
+		targetSeg = strings.TrimPrefix(targetSeg, "~/")
+	}
+	for _, seg := range strings.Split(cleanPath, "/") {
+		if seg == "" {
+			continue
+		}
+		if seg == cleanPat || seg == targetSeg || strings.HasPrefix(seg, cleanPat+".") {
+			return true
+		}
+	}
+	return false
+}
+
+func extractAndStripScope(rawArgs json.RawMessage) (json.RawMessage, string, bool) {
+	if len(rawArgs) == 0 {
+		return rawArgs, "", false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(rawArgs, &obj); err != nil || obj == nil {
+		return rawArgs, "", false
+	}
+	rawScope, exists := obj["_mcp_guard_scope"]
+	if !exists {
+		return rawArgs, "", false
+	}
+	scopeStr, _ := rawScope.(string)
+	delete(obj, "_mcp_guard_scope")
+	cleaned, err := json.Marshal(obj)
+	if err != nil {
+		return rawArgs, scopeStr, false
+	}
+	return cleaned, strings.TrimSpace(scopeStr), true
 }
 
 func isUnderAllowedPath(normPath, allowed string) bool {

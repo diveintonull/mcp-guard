@@ -170,6 +170,14 @@ func runProxy(args []string) error {
 				Approver:               approver,
 				SuspiciousResponseHook: clfHook,
 			},
+			ScopeResolver: func(reqCtx *protocol.RequestContext) string {
+				if reqCtx != nil && reqCtx.Metadata != nil {
+					if s, _ := reqCtx.Metadata["guard_scope"].(string); s != "" {
+						return s
+					}
+				}
+				return os.Getenv("MCP_GUARD_SCOPE")
+			},
 		}
 	}
 

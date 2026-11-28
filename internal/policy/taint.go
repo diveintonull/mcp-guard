@@ -111,6 +111,34 @@ func (t *TaintTracker) EnterScope(sessionID, scopeID string, inheritParent bool)
 	scopes[scopeID] = st
 }
 
+// EnsureScope initializes scopeID only if it does not yet exist in sessionID.
+func (t *TaintTracker) EnsureScope(sessionID, scopeID string, inheritParent bool) {
+	if t == nil {
+		return
+	}
+	scopeID = normalizeScope(scopeID)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	scopes, ok := t.sessions[sessionID]
+	if ok {
+		if _, exists := scopes[scopeID]; exists {
+			return
+		}
+	} else {
+		scopes = make(map[string]*scopeState)
+		t.sessions[sessionID] = scopes
+	}
+	st := &scopeState{level: TaintClean, taintedCalls: make(map[string]int)}
+	if inheritParent {
+		if root, hasRoot := scopes[DefaultScope]; hasRoot && root.level == TaintTainted {
+			st.level = TaintTainted
+			st.events = append(st.events, root.events...)
+		}
+	}
+	scopes[scopeID] = st
+}
+
 // ResetScope clears taint state for a single scope back to CLEAN.
 func (t *TaintTracker) ResetScope(sessionID, scopeID string) {
 	if t == nil {

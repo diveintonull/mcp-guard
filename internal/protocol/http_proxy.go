@@ -15,7 +15,10 @@ import (
 	"time"
 )
 
-const HeaderMCPSessionID = "Mcp-Session-Id"
+const (
+	HeaderMCPSessionID  = "Mcp-Session-Id"
+	HeaderMCPGuardScope = "Mcp-Guard-Scope"
+)
 
 // HTTPProxyConfig configures an MCP Streamable HTTP and SSE transparent proxy.
 type HTTPProxyConfig struct {
@@ -142,6 +145,11 @@ func (p *HTTPProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 		sessionID = fmt.Sprintf("http-%d-%d", time.Now().UnixNano(), seq)
 	}
 
+	meta := map[string]any{}
+	if scope := strings.TrimSpace(r.Header.Get(HeaderMCPGuardScope)); scope != "" {
+		meta["guard_scope"] = scope
+	}
+
 	start := time.Now()
 	reqCtx := &RequestContext{
 		SessionID:  sessionID,
@@ -149,7 +157,7 @@ func (p *HTTPProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 		Method:     msg.Method,
 		Message:    msg.Clone(),
 		ReceivedAt: start,
-		Metadata:   make(map[string]any),
+		Metadata:   meta,
 	}
 
 	blockResp, icErr := p.ic.OnRequest(r.Context(), reqCtx)

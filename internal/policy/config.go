@@ -45,22 +45,25 @@ type DefaultsConfig struct {
 
 // ToolPolicy configures trust level, taint behavior, and argument validation for a tool.
 type ToolPolicy struct {
-	TrustLevel            TrustLevel `yaml:"trust_level"`
-	Risk                  string     `yaml:"risk"`
-	Action                Action     `yaml:"action"`
-	OnTainted             Action     `yaml:"on_tainted"`
-	AllowedDomains        []string   `yaml:"allowed_domains"`
-	DeniedDomains         []string   `yaml:"denied_domains"`
-	AllowedPaths          []string   `yaml:"allowed_paths"`
-	DenyPaths             []string   `yaml:"deny_paths"`
-	DenyPatterns          []string   `yaml:"deny_patterns"`
-	AllowPatterns         []string   `yaml:"allow_patterns"`
-	MaxArgLength          int        `yaml:"max_arg_length"`
-	AllowTaintedQueryParams bool     `yaml:"allow_tainted_query_params"`
-	MaxTaintedCalls       int        `yaml:"max_tainted_calls"`
+	TrustLevel              TrustLevel          `yaml:"trust_level"`
+	Risk                    string              `yaml:"risk"`
+	Action                  Action              `yaml:"action"`
+	OnTainted               Action              `yaml:"on_tainted"`
+	AllowedDomains          []string            `yaml:"allowed_domains"`
+	DeniedDomains           []string            `yaml:"denied_domains"`
+	AllowedPaths            []string            `yaml:"allowed_paths"`
+	DenyPaths               []string            `yaml:"deny_paths"`
+	PathArgs                []string            `yaml:"path_args"`
+	DenyPatterns            []string            `yaml:"deny_patterns"`
+	AllowPatterns           []string            `yaml:"allow_patterns"`
+	ArgRules                map[string][]string `yaml:"arg_rules"`
+	MaxArgLength            int                 `yaml:"max_arg_length"`
+	AllowTaintedQueryParams bool                `yaml:"allow_tainted_query_params"`
+	MaxTaintedCalls         int                 `yaml:"max_tainted_calls"`
 
 	compiledDenyPatterns  []*regexp.Regexp
 	compiledAllowPatterns []*regexp.Regexp
+	compiledArgRules      map[string][]*regexp.Regexp
 }
 
 // CompiledDenyPatterns returns precompiled regexps for DenyPatterns.
@@ -68,9 +71,14 @@ func (tp ToolPolicy) CompiledDenyPatterns() []*regexp.Regexp {
 	return tp.compiledDenyPatterns
 }
 
-// CompiledAllowPatterns returns precompiled regexps for AllowPatterns.
+// CompiledAllowPatterns returns precompiled anchored regexps for AllowPatterns.
 func (tp ToolPolicy) CompiledAllowPatterns() []*regexp.Regexp {
 	return tp.compiledAllowPatterns
+}
+
+// CompiledArgRules returns precompiled anchored regexps per field name.
+func (tp ToolPolicy) CompiledArgRules() map[string][]*regexp.Regexp {
+	return tp.compiledArgRules
 }
 
 // SecretsConfig configures credential brokering and response redaction.
@@ -173,11 +181,26 @@ func (c *PolicyConfig) normalizeAndValidate() error {
 
 		tp.compiledAllowPatterns = make([]*regexp.Regexp, 0, len(tp.AllowPatterns))
 		for _, pat := range tp.AllowPatterns {
-			re, err := regexp.Compile(pat)
+			re, err := compileAnchoredRegex(pat)
 			if err != nil {
 				return fmt.Errorf("tool %q invalid allow_pattern %q: %w", name, pat, err)
 			}
 			tp.compiledAllowPatterns = append(tp.compiledAllowPatterns, re)
+		}
+
+		if len(tp.ArgRules) > 0 {
+			tp.compiledArgRules = make(map[string][]*regexp.Regexp, len(tp.ArgRules))
+			for field, pats := range tp.ArgRules {
+				compiled := make([]*regexp.Regexp, 0, len(pats))
+				for _, pat := range pats {
+					re, err := compileAnchoredRegex(pat)
+					if err != nil {
+						return fmt.Errorf("tool %q arg_rules[%q] invalid regex %q: %w", name, field, pat, err)
+					}
+					compiled = append(compiled, re)
+				}
+				tp.compiledArgRules[field] = compiled
+			}
 		}
 
 		c.Tools[name] = tp
@@ -216,4 +239,11 @@ func (c *PolicyConfig) normalizeAndValidate() error {
 
 func isValidAction(a Action) bool {
 	return a == ActionAllow || a == ActionDeny || a == ActionHITL
+}
+
+func compileAnchoredRegex(pat string) (*regexp.Regexp, error) {
+	if _, err := regexp.Compile(pat); err != nil {
+		return nil, err
+	}
+	return regexp.Compile(`\A(?:` + pat + `)\z`)
 }
