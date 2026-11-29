@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,8 @@ import (
 	"sync"
 	"time"
 )
+
+const methodNotificationsCancelled = "notifications/cancelled"
 
 // StdioProxyConfig configures a transparent MCP stdio proxy wrapping a child process.
 type StdioProxyConfig struct {
@@ -36,12 +39,15 @@ type pendingRequest struct {
 
 // StdioProxy wraps a local MCP server subprocess and intercepts newline-delimited JSON-RPC traffic.
 type StdioProxy struct {
-	cfg     StdioProxyConfig
-	logger  *slog.Logger
-	ic      Interceptor
-	writeMu sync.Mutex
-	pendMu  sync.Mutex
-	pending map[string]pendingRequest
+	cfg        StdioProxyConfig
+	logger     *slog.Logger
+	ic         Interceptor
+	writeMu    sync.Mutex
+	upWriteMu  sync.Mutex
+	pendMu     sync.Mutex
+	pending    map[string]pendingRequest
+	inflightMu sync.Mutex
+	inflight   map[string]context.CancelFunc
 }
 
 // NewStdioProxy constructs a new StdioProxy.
@@ -64,10 +70,11 @@ func NewStdioProxy(cfg StdioProxyConfig) (*StdioProxy, error) {
 		ic = NoopInterceptor{}
 	}
 	return &StdioProxy{
-		cfg:     cfg,
-		logger:  logger,
-		ic:      ic,
-		pending: make(map[string]pendingRequest),
+		cfg:      cfg,
+		logger:   logger,
+		ic:       ic,
+		pending:  make(map[string]pendingRequest),
+		inflight: make(map[string]context.CancelFunc),
 	}, nil
 }
 
@@ -138,12 +145,43 @@ func (p *StdioProxy) Run(ctx context.Context, clientIn io.Reader, clientOut io.W
 }
 
 func (p *StdioProxy) pumpClientToUpstream(ctx context.Context, clientIn io.Reader, clientOut io.Writer, upIn io.Writer) error {
+	var reqWg sync.WaitGroup
+	defer reqWg.Wait()
+
 	reader := bufio.NewReaderSize(clientIn, 64*1024)
 	for {
 		line, err := readJSONLine(reader)
 		if len(line) > 0 {
-			if handleErr := p.handleClientLine(ctx, line, clientOut, upIn); handleErr != nil {
-				return handleErr
+			msg, decErr := DecodeMessage(line)
+			if decErr != nil {
+				p.logger.Warn("invalid client json-rpc message", "error", decErr)
+				errResp := NewErrorResponse(nil, ErrCodeParseError, decErr.Error(), nil)
+				if wErr := p.writeClientMessage(clientOut, errResp); wErr != nil {
+					return wErr
+				}
+			} else if msg.Method == methodNotificationsCancelled {
+				p.cancelInflightFromNotification(msg)
+				if handleErr := p.handleClientMessage(ctx, msg, clientOut, upIn); handleErr != nil {
+					return handleErr
+				}
+			} else if msg.Method == MethodInitialize || msg.Method == MethodNotificationsInitialized {
+				if handleErr := p.handleClientMessage(ctx, msg, clientOut, upIn); handleErr != nil {
+					return handleErr
+				}
+			} else {
+				reqCtx, reqCancel := context.WithCancel(ctx)
+				idKey := ""
+				if msg.IsRequest() {
+					idKey = msg.IDKey()
+					p.setInflight(idKey, reqCancel)
+				}
+				reqWg.Add(1)
+				go func(m *Message, c context.Context, cancel context.CancelFunc, k string) {
+					defer reqWg.Done()
+					defer cancel()
+					defer p.deleteInflight(k)
+					_ = p.handleClientMessage(c, m, clientOut, upIn)
+				}(msg, reqCtx, reqCancel, idKey)
 			}
 		}
 		if err != nil {
@@ -152,14 +190,7 @@ func (p *StdioProxy) pumpClientToUpstream(ctx context.Context, clientIn io.Reade
 	}
 }
 
-func (p *StdioProxy) handleClientLine(ctx context.Context, line []byte, clientOut io.Writer, upIn io.Writer) error {
-	msg, err := DecodeMessage(line)
-	if err != nil {
-		p.logger.Warn("invalid client json-rpc message", "error", err)
-		errResp := NewErrorResponse(nil, ErrCodeParseError, err.Error(), nil)
-		return p.writeClientMessage(clientOut, errResp)
-	}
-
+func (p *StdioProxy) handleClientMessage(ctx context.Context, msg *Message, clientOut io.Writer, upIn io.Writer) error {
 	start := time.Now()
 	reqCtx := &RequestContext{
 		SessionID:  p.cfg.SessionID,
@@ -215,13 +246,56 @@ func (p *StdioProxy) handleClientLine(ctx context.Context, line []byte, clientOu
 		return err
 	}
 	encoded = append(encoded, '\n')
-	if _, err := upIn.Write(encoded); err != nil {
+	p.upWriteMu.Lock()
+	_, wErr := upIn.Write(encoded)
+	p.upWriteMu.Unlock()
+	if wErr != nil {
 		if forwarded.IsRequest() {
 			p.deletePending(forwarded.IDKey())
 		}
-		return err
+		return wErr
 	}
 	return nil
+}
+
+func (p *StdioProxy) setInflight(idKey string, cancel context.CancelFunc) {
+	if idKey == "" {
+		return
+	}
+	p.inflightMu.Lock()
+	p.inflight[idKey] = cancel
+	p.inflightMu.Unlock()
+}
+
+func (p *StdioProxy) deleteInflight(idKey string) {
+	if idKey == "" {
+		return
+	}
+	p.inflightMu.Lock()
+	delete(p.inflight, idKey)
+	p.inflightMu.Unlock()
+}
+
+func (p *StdioProxy) cancelInflightFromNotification(msg *Message) {
+	if msg == nil || len(msg.Params) == 0 {
+		return
+	}
+	var payload struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	if err := json.Unmarshal(msg.Params, &payload); err != nil || len(payload.RequestID) == 0 {
+		return
+	}
+	idKey := (&Message{ID: payload.RequestID}).IDKey()
+	if idKey == "" {
+		return
+	}
+	p.inflightMu.Lock()
+	cancelFn, ok := p.inflight[idKey]
+	p.inflightMu.Unlock()
+	if ok && cancelFn != nil {
+		cancelFn()
+	}
 }
 
 func (p *StdioProxy) pumpUpstreamToClient(ctx context.Context, upOut io.Reader, clientOut io.Writer) error {

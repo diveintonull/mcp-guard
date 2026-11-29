@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -33,12 +35,14 @@ type HTTPProxyConfig struct {
 
 // HTTPProxy intercepts MCP Streamable HTTP (POST JSON / SSE) and SSE (GET) traffic.
 type HTTPProxy struct {
-	cfg         HTTPProxyConfig
-	upstream    *url.URL
-	client      *http.Client
-	ic          Interceptor
-	logger      *slog.Logger
-	sessionSeq  atomic.Uint64
+	cfg            HTTPProxyConfig
+	upstream       *url.URL
+	client         *http.Client
+	ic             Interceptor
+	logger         *slog.Logger
+	sessionSeq     atomic.Uint64
+	sessMu         sync.RWMutex
+	clientSessions map[string]string
 }
 
 // NewHTTPProxy creates an HTTPProxy targeting cfg.UpstreamURL.
@@ -75,11 +79,12 @@ func NewHTTPProxy(cfg HTTPProxyConfig) (*HTTPProxy, error) {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &HTTPProxy{
-		cfg:      cfg,
-		upstream: u,
-		client:   client,
-		ic:       ic,
-		logger:   logger,
+		cfg:            cfg,
+		upstream:       u,
+		client:         client,
+		ic:             ic,
+		logger:         logger,
+		clientSessions: make(map[string]string),
 	}, nil
 }
 
@@ -139,11 +144,7 @@ func (p *HTTPProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sessionID := r.Header.Get(HeaderMCPSessionID)
-	if sessionID == "" {
-		seq := p.sessionSeq.Add(1)
-		sessionID = fmt.Sprintf("http-%d-%d", time.Now().UnixNano(), seq)
-	}
+	sessionID := p.resolveSessionID(r)
 
 	meta := map[string]any{}
 	if scope := strings.TrimSpace(r.Header.Get(HeaderMCPGuardScope)); scope != "" {
@@ -213,6 +214,7 @@ func (p *HTTPProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 
 	if upSess := upResp.Header.Get(HeaderMCPSessionID); upSess != "" {
 		sessionID = upSess
+		p.rememberClientSession(r, upSess)
 	}
 
 	ct := strings.ToLower(upResp.Header.Get("Content-Type"))
@@ -344,6 +346,9 @@ func (p *HTTPProxy) handleSSEResponse(
 }
 
 func (p *HTTPProxy) handlePassthrough(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodDelete {
+		p.clearClientSession(r)
+	}
 	targetURL := p.resolveTargetURL(r)
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
 	if err != nil {
@@ -455,6 +460,54 @@ func copyResponseHeaders(src, dst http.Header) {
 			dst.Add(k, v)
 		}
 	}
+}
+
+func (p *HTTPProxy) resolveSessionID(r *http.Request) string {
+	if sid := strings.TrimSpace(r.Header.Get(HeaderMCPSessionID)); sid != "" {
+		return sid
+	}
+	key := clientFingerprint(r)
+	p.sessMu.RLock()
+	if existing, ok := p.clientSessions[key]; ok && existing != "" {
+		p.sessMu.RUnlock()
+		return existing
+	}
+	p.sessMu.RUnlock()
+
+	p.sessMu.Lock()
+	defer p.sessMu.Unlock()
+	if existing, ok := p.clientSessions[key]; ok && existing != "" {
+		return existing
+	}
+	seq := p.sessionSeq.Add(1)
+	sid := fmt.Sprintf("gw-sess-%d", seq)
+	p.clientSessions[key] = sid
+	return sid
+}
+
+func (p *HTTPProxy) rememberClientSession(r *http.Request, sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	key := clientFingerprint(r)
+	p.sessMu.Lock()
+	p.clientSessions[key] = sessionID
+	p.sessMu.Unlock()
+}
+
+func (p *HTTPProxy) clearClientSession(r *http.Request) {
+	key := clientFingerprint(r)
+	p.sessMu.Lock()
+	delete(p.clientSessions, key)
+	p.sessMu.Unlock()
+}
+
+func clientFingerprint(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return host + "|" + r.UserAgent()
 }
 
 func writeJSONResponse(w http.ResponseWriter, status int, sessionID string, msg *Message) {

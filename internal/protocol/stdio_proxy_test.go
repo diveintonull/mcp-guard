@@ -215,3 +215,96 @@ func TestStdioProxyRequestBlockAndResponseOverride(t *testing.T) {
 		t.Fatalf("expected ErrCodePolicyDenied on blocked tools/call, got %+v", callMsg)
 	}
 }
+
+type blockingHITLTestInterceptor struct {
+	started chan struct{}
+}
+
+func (b *blockingHITLTestInterceptor) OnRequest(ctx context.Context, reqCtx *RequestContext) (*Message, error) {
+	if reqCtx.Method == MethodToolsCall && strings.Contains(string(reqCtx.Message.Params), "slow_hitl") {
+		select {
+		case b.started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return NewErrorResponse(reqCtx.Message.ID, ErrCodeHITLDenied, "cancelled while awaiting HITL", nil), nil
+	}
+	return nil, nil
+}
+
+func (b *blockingHITLTestInterceptor) OnResponse(_ context.Context, _ *ResponseContext) (*Message, error) {
+	return nil, nil
+}
+
+func TestStdioProxyNonBlockingHITLAndCancelNotification(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	hitlIC := &blockingHITLTestInterceptor{started: make(chan struct{}, 1)}
+	proxy, err := NewStdioProxy(StdioProxyConfig{
+		ServerName:  "helper-mcp",
+		Command:     os.Args[0],
+		Args:        []string{"-test.run=TestHelperProcess"},
+		Env:         append(os.Environ(), "GO_WANT_HELPER_PROCESS=1"),
+		Interceptor: hitlIC,
+	})
+	if err != nil {
+		t.Fatalf("NewStdioProxy: %v", err)
+	}
+
+	clientR, clientInW := io.Pipe()
+	clientOutR, clientW := io.Pipe()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- proxy.Run(ctx, clientR, clientW)
+		_ = clientW.Close()
+	}()
+
+	respCh := make(chan *Message, 4)
+	go func() {
+		br := bufio.NewReaderSize(clientOutR, 64*1024)
+		for {
+			line, rErr := readJSONLine(br)
+			if len(line) > 0 {
+				if msg, dErr := DecodeMessage(line); dErr == nil {
+					respCh <- msg
+				}
+			}
+			if rErr != nil {
+				close(respCh)
+				return
+			}
+		}
+	}()
+
+	// 1. Send slow HITL request id=1
+	_, _ = io.WriteString(clientInW, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow_hitl"}}`+"\n")
+	<-hitlIC.started
+
+	// 2. While id=1 is waiting on HITL, id=2 (echo) MUST complete immediately without blocking
+	_, _ = io.WriteString(clientInW, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"text":"fast"}}}`+"\n")
+	select {
+	case fastResp := <-respCh:
+		if fastResp.IDKey() != "2" || !strings.Contains(string(fastResp.Result), "fast") {
+			t.Fatalf("expected id=2 echo response before id=1, got %+v", fastResp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for non-blocking id=2 while id=1 awaited HITL")
+	}
+
+	// 3. Send notifications/cancelled for requestId=1 -> id=1 must abort promptly
+	_, _ = io.WriteString(clientInW, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"user cancelled"}}`+"\n")
+	select {
+	case cancelResp := <-respCh:
+		if cancelResp.IDKey() != "1" || cancelResp.Error == nil || cancelResp.Error.Code != ErrCodeHITLDenied {
+			t.Fatalf("expected cancelled HITL error for id=1, got %+v", cancelResp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for id=1 cancellation")
+	}
+
+	_ = clientInW.Close()
+	if err := <-errCh; err != nil {
+		t.Fatalf("proxy.Run: %v", err)
+	}
+}

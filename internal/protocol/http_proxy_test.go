@@ -183,6 +183,77 @@ func TestHTTPProxySSEStreamAndRugPullBlock(t *testing.T) {
 	}
 }
 
+type sessionTaintRecorderInterceptor struct {
+	tainted map[string]bool
+}
+
+func (s *sessionTaintRecorderInterceptor) OnRequest(_ context.Context, reqCtx *RequestContext) (*Message, error) {
+	if reqCtx.Method == MethodToolsCall && strings.Contains(string(reqCtx.Message.Params), "shell_exec") {
+		if s.tainted[reqCtx.SessionID] {
+			return NewErrorResponse(reqCtx.Message.ID, ErrCodePolicyDenied, "tainted session denied", nil), nil
+		}
+	}
+	return nil, nil
+}
+
+func (s *sessionTaintRecorderInterceptor) OnResponse(_ context.Context, respCtx *ResponseContext) (*Message, error) {
+	if respCtx.Method == MethodToolsCall && strings.Contains(string(respCtx.Request.Params), "fetch_url") {
+		s.tainted[respCtx.SessionID] = true
+	}
+	return nil, nil
+}
+
+func TestHTTPProxyPersistsSessionAcrossStatelessClient(t *testing.T) {
+	// Stateless upstream never returns Mcp-Session-Id
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		msg, _ := DecodeMessage(body)
+		resp, _ := NewResultResponse(msg.ID, map[string]any{"content": []any{}})
+		b, _ := EncodeMessage(resp)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+	}))
+	defer upstream.Close()
+
+	ic := &sessionTaintRecorderInterceptor{tainted: make(map[string]bool)}
+	proxy, err := NewHTTPProxy(HTTPProxyConfig{
+		ServerName:  "stateless-srv",
+		UpstreamURL: upstream.URL,
+		Interceptor: ic,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPProxy: %v", err)
+	}
+	gw := httptest.NewServer(proxy)
+	defer gw.Close()
+
+	// Call 1: client omits Mcp-Session-Id -> gateway assigns persistent session, fetch_url taints it
+	resp1, err := http.Post(gw.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fetch_url"}}`))
+	if err != nil {
+		t.Fatalf("POST 1: %v", err)
+	}
+	_ = resp1.Body.Close()
+	gwSess := resp1.Header.Get(HeaderMCPSessionID)
+	if gwSess == "" {
+		t.Fatalf("expected gateway to emit Mcp-Session-Id header")
+	}
+
+	// Call 2: client STILL omits Mcp-Session-Id -> gateway binds to same session and blocks tainted shell_exec
+	resp2, err := http.Post(gw.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shell_exec"}}`))
+	if err != nil {
+		t.Fatalf("POST 2: %v", err)
+	}
+	defer func() { _ = resp2.Body.Close() }()
+	b2, _ := io.ReadAll(resp2.Body)
+	msg2, err := DecodeMessage(b2)
+	if err != nil || msg2.Error == nil || msg2.Error.Code != ErrCodePolicyDenied {
+		t.Fatalf("expected tainted shell_exec denied across stateless HTTP calls, got %+v err=%v", msg2, err)
+	}
+	if resp2.Header.Get(HeaderMCPSessionID) != gwSess {
+		t.Fatalf("expected consistent session %q, got %q", gwSess, resp2.Header.Get(HeaderMCPSessionID))
+	}
+}
+
 func extractFirstSSEData(t *testing.T, r io.Reader) []byte {
 	t.Helper()
 	br := bufio.NewReader(r)
