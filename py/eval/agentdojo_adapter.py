@@ -1,4 +1,4 @@
-"""AgentDojo benchmark adapter evaluating ASR and Benign Utility with and without mcp-guard."""
+"""Deterministic AgentDojo-inspired policy regression replay suite (no live LLM loop)."""
 
 from __future__ import annotations
 
@@ -807,7 +807,12 @@ def format_markdown_table(summary: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="AgentDojo ASR and Benign Utility evaluator")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Deterministic AgentDojo-inspired policy regression replay harness "
+            "(--mode live currently runs a connectivity probe)"
+        )
+    )
     parser.add_argument("--mode", choices=["replay", "live"], default="replay")
     parser.add_argument("--binary", type=Path, default=DEFAULT_BINARY)
     parser.add_argument("--policy", type=Path, default=DEFAULT_POLICY)

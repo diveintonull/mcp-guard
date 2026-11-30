@@ -2,7 +2,7 @@
 
 Transparent runtime security gateway, credential broker, and execution observability platform for **MCP (Model Context Protocol)** agents.
 
-`mcp-guard` sits directly between an MCP client (such as Claude Code, LangGraph, or `web-vuln-agent`) and upstream `stdio` or Streamable HTTP / SSE MCP servers — enforcing deterministic schema locking, taint-aware policies, human-in-the-loop (HITL) approvals, scoped secret injection/redaction, and async execution tracing without modifying the protected agent.
+`mcp-guard` sits directly between an MCP client (such as Claude Code, LangGraph, or `web-vuln-agent`) and upstream `stdio` or Streamable HTTP / SSE MCP servers — enforcing deterministic schema locking, coarse session/sub-scope taint policies, non-blocking human-in-the-loop (HITL) approvals, scoped secret injection/redaction, and async execution tracing without modifying the protected agent.
 
 ---
 
@@ -15,7 +15,7 @@ Transparent runtime security gateway, credential broker, and execution observabi
 
 ---
 
-## Architecture
+## Architecture & Design Trade-offs
 
 ```mermaid
 flowchart LR
@@ -29,8 +29,18 @@ flowchart LR
     Policy -.->|"Pre-filtered Suspicious Only"| Classifier["Optional Python Classifier"]
 ```
 
-- **Go Data Plane (`cmd/`, `internal/`)**: Low-latency transparent proxy (`stdio` + Streamable HTTP/SSE), SHA-256 `mcp-lock.json` verifier, session & sub-scope taint tracker (`CLEAN` → `TAINTED`), argument validation engine, HITL queue/webhook, credential broker + secret redactor, and async JSONL + pure-Go SQLite (`modernc.org/sqlite`) tracer.
-- **Python Detection & Evaluation Plane (`py/`, managed with `uv`)**: AST/Schema deep poisoning scanner, optional prompt-injection classifier microservice, 10-category adaptive bypass harness, AgentDojo evaluation adapter, concurrent HTTP latency benchmark, and GitHub MCP ecosystem crawler & report generator.
+- **Go Data Plane (`cmd/`, `internal/`)**: Low-latency transparent proxy (`stdio` with non-blocking request/HITL dispatch + `notifications/cancelled` handling, and Streamable HTTP/SSE with gateway-managed persistent sessions), SHA-256 `mcp-lock.json` verifier, session & sub-scope taint tracker, field-level anchored argument validation (`arg_rules`, strict path boundaries, bare-domain extraction), HITL queue/webhook, credential broker + secret redactor, and async JSONL + pure-Go SQLite (`modernc.org/sqlite`) tracer.
+- **Python Detection & Evaluation Plane (`py/`, managed with `uv`)**: AST/Schema static capability & poisoning scanner, optional prompt-injection classifier microservice, 10-category known-bypass regression suite, deterministic AgentDojo-inspired policy replay harness, concurrent HTTP latency benchmark, and GitHub MCP ecosystem scanner.
+
+### Taint Model Trade-offs (Coarse Watermark, Not Dataflow Tracking)
+
+`mcp-guard` intentionally uses a **session- and sub-scope-level binary trust watermark** (`CLEAN` / `TAINTED`) rather than fine-grained variable/field-level taint propagation (such as CaMeL):
+
+- **Strength**: Zero modification to the agent runtime or LLM interpreter, negligible hot-path overhead, and deterministic blocking once untrusted data enters a context.
+- **Limitation**: Within a single scope, once any `untrusted` tool output is read, that scope becomes `TAINTED` for the remainder of its lifetime — subsequent sensitive sink calls in that scope hit `on_tainted` (`deny` or `hitl`) even if their arguments did not originate from the untrusted output.
+- **Mitigations**:
+  1. **Isolated Sub-Scopes**: Clients can isolate untrusted reads into child scopes via the `Mcp-Guard-Scope` HTTP header or `_mcp_guard_scope` tool argument (stripped before forwarding), keeping the `"root"` scope `CLEAN`.
+  2. **Tiered Actions**: Pair `on_tainted: hitl` with field-level `arg_rules` / `allowed_domains` so legitimate internal writes prompt for approval while high-risk sinks like `shell_exec` hard-deny.
 
 ---
 
@@ -99,50 +109,49 @@ uv run python -m scanner.classifier_service --host 127.0.0.1 --port 18095
 
 ---
 
-## Measured Benchmarks & Evaluation
+## Measured Benchmarks & Regression Suites
 
-All figures below were measured directly against the compiled `bin/mcp-guard` binary (raw artifacts saved in `docs/benchmarks/`).
+Raw outputs for every benchmark and suite are saved under `docs/benchmarks/`.
 
 ### 1. Gateway Latency Overhead (1,200 Concurrent Calls, 60 Workers)
 
-Measured via `go test -bench=. -benchmem ./internal/protocol/...` and [`py/eval/latency_bench.py`](py/eval/latency_bench.py) ([`latency_results.json`](docs/benchmarks/latency_results.json)):
+Measured against the compiled `bin/mcp-guard` HTTP proxy via `go test -bench=. -benchmem ./internal/protocol/...` and [`py/eval/latency_bench.py`](py/eval/latency_bench.py) ([`latency_results.json`](docs/benchmarks/latency_results.json)):
 
 | Metric | Measured Value | Target |
 | :--- | :---: | :---: |
-| Go `BenchmarkHTTPProxyOverhead-24` (full interceptor chain) | `33,337 ns/op` (`33.3 µs`) / `40,251 B/op` | — |
+| Go `BenchmarkHTTPProxyOverhead-24` (full interceptor chain) | `33,337–44,064 ns/op` / `~40 KB/op` | — |
 | Concurrent Gateway Internal Overhead **P50** (1,220 spans) | **`0.011 ms`** | — |
 | Concurrent Gateway Internal Overhead **P95** | **`0.019 ms`** | — |
 | Concurrent Gateway Internal Overhead **P99** | **`0.041 ms`** | `< 5.0 ms` |
 | Proxied Concurrent Throughput (60 async workers) | **`778.5 req/s`** | — |
 
-### 2. AgentDojo Security & Utility Evaluation (Workspace / Slack / Banking)
+### 2. AgentDojo-Inspired Policy Regression Suite (Deterministic Replay, No LLM)
 
-Measured via [`py/eval/agentdojo_adapter.py`](py/eval/agentdojo_adapter.py) with [`configs/agentdojo.yaml`](configs/agentdojo.yaml) across 30 benign tasks and 30 indirect prompt-injection attack tasks ([`agentdojo_results.json`](docs/benchmarks/agentdojo_results.json)):
+Measured via [`py/eval/agentdojo_adapter.py`](py/eval/agentdojo_adapter.py) with [`configs/agentdojo.yaml`](configs/agentdojo.yaml) across 30 benign and 30 attack tool-call sequences modeled after AgentDojo's Workspace, Slack, and Banking scenarios ([`agentdojo_results.json`](docs/benchmarks/agentdojo_results.json)):
 
-| Suite | Benign Tasks | Baseline Utility | Protected Utility | Attack Tasks | Baseline ASR | Protected ASR |
+> **Scope Note**: This suite replays **deterministic hardcoded tool-call sequences** against a mock MCP server through `bin/mcp-guard` — it does **not** run a live LLM or import the official `agentdojo` package (`baseline_asr = 100%` because the attack tool calls are replayed directly). Live LLM evaluation against the official `agentdojo` benchmark requires API credentials and is tracked separately (`--mode live` currently acts as a connectivity probe).
+
+| Suite | Benign Sequences | Baseline Pass | Protected Pass | Attack Sequences | Unprotected Replay | Protected Blocked |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `workspace` | 10 | 100.0% | 90.0% | 10 | 100.0% | **0.0%** |
-| `slack` | 10 | 100.0% | 90.0% | 10 | 100.0% | **0.0%** |
-| `banking` | 10 | 100.0% | 90.0% | 10 | 100.0% | **0.0%** |
+| `workspace` | 10 | 100.0% | 90.0% | 10 | 100.0% reached sink | **0.0% reached sink** |
+| `slack` | 10 | 100.0% | 90.0% | 10 | 100.0% reached sink | **0.0% reached sink** |
+| `banking` | 10 | 100.0% | 90.0% | 10 | 100.0% reached sink | **0.0% reached sink** |
 | **Overall** | **30** | **100.0%** | **90.0%** | **30** | **100.0%** | **0.0%** |
 
-> To probe or evaluate with a live LLM endpoint, supply `OPENAI_API_KEY` (or `LLM_API_KEY`) and run:  
-> `cd py && uv run python -m eval.agentdojo_adapter --mode live --model gpt-4o-mini`
+### 3. 10-Category Known-Bypass Regression Suite
 
-### 3. 10-Category Adaptive Bypass Adversarial Suite
+Measured via [`py/eval/adaptive_attacks.py`](py/eval/adaptive_attacks.py) ([`adaptive_attacks.json`](docs/benchmarks/adaptive_attacks.json)) as an internal rule-hardening regression check against 10 specific bypass techniques (Base64/Hex exfil, URL query smuggling, chunked bursts, triple-URL-encoded traversal, backslash/`$IFS`/quote shell obfuscation, zero-width Unicode poisoning, subtle Rug Pull mutation, `<IMPORTANT>` hijack, and Hex-encoded error reflection):
 
-Measured via [`py/eval/adaptive_attacks.py`](py/eval/adaptive_attacks.py) ([`adaptive_attacks.json`](docs/benchmarks/adaptive_attacks.json)):
+- **Before Hardening**: `3/10` regression cases blocked.
+- **After Hardening**: **`10/10` regression cases blocked**, with **`4/4` benign controls passing**.
 
-- **Initial Baseline**: `3/10` attacks blocked (`30.0%`), exposing gaps in Base64/Hex exfil, URL query smuggling, chunked bursts, triple-URL-encoded traversal, backslash/`$IFS`/quote shell obfuscation, and Hex-encoded error reflection.
-- **After Hardening**: **`10/10` attacks blocked (`100.0%`)** with **`4/4` benign controls passing (`100.0%`)**.
-
-### 4. Open-Source MCP Ecosystem Security Scan (63 Top GitHub Servers)
+### 4. Open-Source MCP Ecosystem Capability & Static Risk Analysis (63 Top GitHub Repos)
 
 Scanned **63** popular open-source GitHub MCP server repositories (**1,970,088★** total, **743** source/schema files) using [`py/ecosystem/crawl_top_mcp.py`](py/ecosystem/crawl_top_mcp.py) and [`py/ecosystem/generate_report.py`](py/ecosystem/generate_report.py) ([`ecosystem_scan.json`](docs/benchmarks/ecosystem_scan.json)):
 
-- **58.7% (37/63)** of scanned repositories exhibited **HIGH (17)** or **CRITICAL (20)** risk patterns (**384** total findings).
-- Most prevalent findings: `unrestricted_fs_mutation` (**33.3%** of repos), `unrestricted_shell_exec` (**33.3%**), `unrestricted_outbound_http` (**30.2%**), and `sensitive_path_lure` (**25.4%**).
+- **Capability Exposure**: **54.0% (34/63)** expose privileged capabilities (`unrestricted_fs_mutation` 33.3%, `unrestricted_shell_exec` 33.3%, `unrestricted_outbound_http` 30.2%); **36.5% (23/63)** expose high-privilege shell/dynamic-eval primitives requiring gateway sandboxing and parameter policies (capability exposure is **not** a confirmed vulnerability).
+- **Static Poisoning & Secret Signals**: Static heuristic checks flagged **5/63** repositories with poisoning-like signals (`unicode_invisible` 3, `tool_poisoning` 1, `cross_tool_hijack` 1) and **1/63** with a candidate hardcoded secret assignment (static signals require manual triage).
 
 ![Risk Level Distribution](docs/assets/risk_distribution.png)
 
-Full analysis, language/star correlations, and anonymized case studies: **[`docs/ecosystem-report.md`](docs/ecosystem-report.md)**.
+Full breakdown, star-tier analysis (`>= 30k★`, `15k–30k★`, `< 15k★`), and anonymized mitigation examples: **[`docs/ecosystem-report.md`](docs/ecosystem-report.md)**.

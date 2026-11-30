@@ -120,8 +120,12 @@ func TestE2EStdioProxyTraceAndReplay(t *testing.T) {
 	if len(resps) != 4 {
 		t.Fatalf("expected 4 responses, got %d", len(resps))
 	}
-	if !strings.Contains(string(resps[2].Result), "hello-mcp") || !strings.Contains(string(resps[3].Result), `"5"`) {
-		t.Fatalf("unexpected tool results: %s / %s", string(resps[2].Result), string(resps[3].Result))
+	byID := make(map[string]*protocol.Message, len(resps))
+	for _, r := range resps {
+		byID[r.IDKey()] = r
+	}
+	if !strings.Contains(string(byID["3"].Result), "hello-mcp") || !strings.Contains(string(byID["4"].Result), `"5"`) {
+		t.Fatalf("unexpected tool results: %s / %s", string(byID["3"].Result), string(byID["4"].Result))
 	}
 
 	records, err := trace.LoadTrace(traceDir, "run_e2e_normal")
