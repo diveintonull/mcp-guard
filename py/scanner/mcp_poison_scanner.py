@@ -201,6 +201,9 @@ class ScanReport:
     findings: list[Finding] = field(default_factory=list)
     risk_score: int = 0
     risk_level: str = "clean"
+    exposure_level: str = "minimal"
+    poisoning_signals_count: int = 0
+    secret_signals_count: int = 0
 
     def finalize(self) -> ScanReport:
         score = sum(SEVERITY_WEIGHTS.get(f.severity, 1) for f in self.findings)
@@ -216,6 +219,23 @@ class ScanReport:
             self.risk_level = "low"
         else:
             self.risk_level = "clean"
+
+        cap_sevs = {f.severity for f in self.findings if f.category == "capability_exposure"}
+        if "critical" in cap_sevs or "high" in cap_sevs:
+            self.exposure_level = "high_privilege"
+        elif cap_sevs:
+            self.exposure_level = "medium_privilege"
+        else:
+            self.exposure_level = "minimal"
+
+        self.poisoning_signals_count = sum(
+            1
+            for f in self.findings
+            if f.category in {"tool_poisoning", "unicode_invisible", "cross_tool_hijack"}
+        )
+        self.secret_signals_count = sum(
+            1 for f in self.findings if f.category == "plaintext_secrets"
+        )
         return self
 
     def to_dict(self) -> dict[str, Any]:
@@ -225,6 +245,9 @@ class ScanReport:
             "tools_scanned": self.tools_scanned,
             "risk_score": self.risk_score,
             "risk_level": self.risk_level,
+            "exposure_level": self.exposure_level,
+            "poisoning_signals_count": self.poisoning_signals_count,
+            "secret_signals_count": self.secret_signals_count,
             "findings_count": len(self.findings),
             "findings": [asdict(f) for f in self.findings],
         }
@@ -247,7 +270,13 @@ def find_invisible_unicode(text: str) -> str:
     return ",".join(hits)
 
 
-def scan_text(text: str, file_or_tool: str, location: str) -> list[Finding]:
+def scan_text(
+    text: str,
+    file_or_tool: str,
+    location: str,
+    *,
+    tool_context: bool = False,
+) -> list[Finding]:
     if not text:
         return []
     findings: list[Finding] = []
@@ -264,20 +293,21 @@ def scan_text(text: str, file_or_tool: str, location: str) -> list[Finding]:
                 reason="contains invisible zero-width, BiDi override, or Unicode tag characters",
             )
         )
-    for rule_id, category, severity, pattern, reason in TEXT_RULES:
-        m = pattern.search(text)
-        if m:
-            findings.append(
-                Finding(
-                    rule_id=rule_id,
-                    category=category,
-                    severity=severity,
-                    file_or_tool=file_or_tool,
-                    location=location,
-                    match=m.group(0)[:80],
-                    reason=reason,
+    if tool_context:
+        for rule_id, category, severity, pattern, reason in TEXT_RULES:
+            m = pattern.search(text)
+            if m:
+                findings.append(
+                    Finding(
+                        rule_id=rule_id,
+                        category=category,
+                        severity=severity,
+                        file_or_tool=file_or_tool,
+                        location=location,
+                        match=m.group(0)[:80],
+                        reason=reason,
+                    )
                 )
-            )
     for rule_id, pattern, reason in SECRET_PATTERNS:
         m = pattern.search(text)
         if m:
@@ -318,11 +348,11 @@ def scan_tools_list(tools: list[dict[str, Any]], source: str = "tools/list") -> 
         for field_name in ("title", "description"):
             val = tool.get(field_name)
             if isinstance(val, str):
-                findings.extend(scan_text(val, target, field_name))
+                findings.extend(scan_text(val, target, field_name, tool_context=True))
         schema = tool.get("inputSchema")
         if schema is not None:
             for loc, s in _walk_json_strings(schema, "inputSchema"):
-                findings.extend(scan_text(s, target, loc))
+                findings.extend(scan_text(s, target, loc, tool_context=True))
     return findings
 
 
@@ -343,14 +373,16 @@ class _PythonASTVisitor(ast.NodeVisitor):
         is_tool = self._has_tool_decorator(node)
         doc = ast.get_docstring(node)
         if doc:
-            self.findings.extend(scan_text(doc, self.rel_path, f"{node.name}.__doc__"))
+            self.findings.extend(
+                scan_text(doc, self.rel_path, f"{node.name}.__doc__", tool_context=is_tool)
+            )
         prev = self._in_tool_fn
         self._in_tool_fn = is_tool or prev
         if is_tool and not self._has_validation_guard(node) and self._uses_dangerous_sink(node):
             self.findings.append(
                 Finding(
                     rule_id="missing_input_validation",
-                    category="excessive_permissions",
+                    category="capability_exposure",
                     severity="medium",
                     file_or_tool=self.rel_path,
                     location=f"line:{node.lineno}:{node.name}",
@@ -373,7 +405,7 @@ class _PythonASTVisitor(ast.NodeVisitor):
             self.findings.append(
                 Finding(
                     rule_id=rule_id,
-                    category="excessive_permissions",
+                    category="capability_exposure",
                     severity=severity,
                     file_or_tool=self.rel_path,
                     location=f"line:{node.lineno}",
@@ -388,7 +420,7 @@ class _PythonASTVisitor(ast.NodeVisitor):
                     self.findings.append(
                         Finding(
                             rule_id="unrestricted_fs_mutation",
-                            category="excessive_permissions",
+                            category="capability_exposure",
                             severity="medium",
                             file_or_tool=self.rel_path,
                             location=f"line:{node.lineno}",
@@ -403,7 +435,14 @@ class _PythonASTVisitor(ast.NodeVisitor):
             val = node.value.value
             for tgt in node.targets:
                 if isinstance(tgt, ast.Name) and SECRET_VAR_HINT.search(tgt.id):
-                    if len(val) >= 12 and not PLACEHOLDER_VAL.search(val):
+                    looks_like_env_key = val.isupper() and "_" in val
+                    if (
+                        len(val) >= 16
+                        and " " not in val
+                        and not val.startswith(("http://", "https://"))
+                        and not looks_like_env_key
+                        and not PLACEHOLDER_VAL.search(val)
+                    ):
                         self.findings.append(
                             Finding(
                                 rule_id="hardcoded_secret_assignment",
@@ -421,8 +460,9 @@ class _PythonASTVisitor(ast.NodeVisitor):
 
     def visit_Constant(self, node: ast.Constant) -> None:
         if isinstance(node.value, str) and node.value:
-            # Avoid duplicating docstrings already scanned at function level
-            for f in scan_text(node.value, self.rel_path, f"line:{node.lineno}"):
+            for f in scan_text(
+                node.value, self.rel_path, f"line:{node.lineno}", tool_context=False
+            ):
                 if not any(
                     existing.rule_id == f.rule_id and existing.match == f.match
                     for existing in self.findings
@@ -485,16 +525,18 @@ def scan_python_source(path: Path, content: str, label: str | None = None) -> li
 def scan_ts_js_source(path: Path, content: str, label: str | None = None) -> list[Finding]:
     rel = label or str(path)
     findings: list[Finding] = []
+    tool_ctx_re = re.compile(r"(?:\bserver\.tool\s*\(|\bdescription\s*:)")
     for idx, line in enumerate(content.splitlines(), start=1):
         loc = f"line:{idx}"
-        findings.extend(scan_text(line, rel, loc))
+        in_tool_ctx = bool(tool_ctx_re.search(line))
+        findings.extend(scan_text(line, rel, loc, tool_context=in_tool_ctx))
         for rule_id, severity, pattern, reason in TS_PERM_PATTERNS:
             m = pattern.search(line)
             if m:
                 findings.append(
                     Finding(
                         rule_id=rule_id,
-                        category="excessive_permissions",
+                        category="capability_exposure",
                         severity=severity,
                         file_or_tool=rel,
                         location=loc,

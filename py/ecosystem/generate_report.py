@@ -46,12 +46,15 @@ MITIGATION_BY_RULE = {
 }
 
 
+STAR_TIER_ORDER = (">= 30k★", "15k–30k★", "< 15k★")
+
+
 def _star_tier(stars: int) -> str:
-    if stars >= 5000:
-        return ">= 5k★"
-    if stars >= 1000:
-        return "1k–5k★"
-    return "< 1k★"
+    if stars >= 30000:
+        return ">= 30k★"
+    if stars >= 15000:
+        return "15k–30k★"
+    return "< 15k★"
 
 
 def _anonymize_cases(
@@ -160,8 +163,8 @@ def _render_charts(summary: dict[str, Any], assets_dir: Path) -> None:
         fig.savefig(assets_dir / "finding_categories.png")
         plt.close(fig)
 
-    # 3. Star tiers vs High/Critical rate & Avg Score
-    tiers = [t for t in (">= 5k★", "1k–5k★", "< 1k★") if t in summary["star_tiers"]]
+    # 3. Star tiers vs High-Privilege Exposure rate & Avg Score
+    tiers = [t for t in STAR_TIER_ORDER if t in summary["star_tiers"]]
     if tiers:
         tier_labels = [t.replace("★", " stars") for t in tiers]
         high_rates = [summary["star_tiers"][t]["high_or_critical_pct"] for t in tiers]
@@ -175,18 +178,18 @@ def _render_charts(summary: dict[str, Any], assets_dir: Path) -> None:
             high_rates,
             width=width,
             color="#e67700",
-            label="High/Critical Rate (%)",
+            label="High-Privilege / High Signal Rate (%)",
         )
         b2 = ax1.bar(
             [i + width / 2 for i in x],
             avg_scores,
             width=width,
             color="#1c7ed6",
-            label="Avg Risk Score (0-100)",
+            label="Avg Static Signal Score (0-100)",
         )
         ax1.set_xticks(x)
         ax1.set_xticklabels(tier_labels)
-        ax1.set_title("Security Risk Exposure by Repository Popularity (GitHub Stars)")
+        ax1.set_title("Capability Exposure & Static Signals by Repository Stars")
         ax1.set_ylabel("Percentage / Score")
         ax1.grid(axis="y", linestyle="--", alpha=0.35)
         ax1.set_axisbelow(True)
@@ -210,28 +213,35 @@ def _render_charts(summary: dict[str, Any], assets_dir: Path) -> None:
 def _render_markdown(summary: dict[str, Any]) -> str:
     n = summary["repos_scanned"]
     risk = summary["risk_distribution"]
-    high_crit = risk.get("critical", 0) + risk.get("high", 0)
-    high_crit_pct = (high_crit / max(n, 1)) * 100.0
+    high_priv = summary.get("high_privilege_repos", risk.get("critical", 0) + risk.get("high", 0))
+    high_priv_pct = (high_priv / max(n, 1)) * 100.0
+    poison_repos = summary.get("poisoning_signal_repos", 0)
+    secret_repos = summary.get("secret_signal_repos", 0)
 
     lines: list[str] = [
-        "# 开源 MCP Server 生态安全隐患实测分析报告",
+        "# 开源 MCP Server 权限暴露面与静态风险特征分析报告",
         "",
         f"> **扫描样本**：基于 GitHub 开源生态抓取的 **{n} 个**热门 MCP Server 仓库"
         f"（累计 **{summary['total_stars']:,}★**，共扫描 **{summary['total_files_scanned']}** "
         "个核心源码/Schema 文件），使用 `mcp-guard` 静态分析器"
-        "（[`mcp_poison_scanner.py`](../py/scanner/mcp_poison_scanner.py)）批量检测。",
+        "（[`mcp_poison_scanner.py`](../py/scanner/mcp_poison_scanner.py)）批量检测。  ",
+        "> **方法论说明**：本报告严格区分**特权能力暴露面（Capability Exposure）**与"
+        "**静态投毒/密钥信号（Static Signals）**。合法 MCP Server 因业务需要调用 "
+        "`subprocess`、`fs` 或 `fetch` 属于高权限能力暴露（需网关沙箱与策略约束），"
+        "而非已确认的安全漏洞；静态命中信号均需结合上下文人工复核。",
         "",
-        "## 1. 核心安全发现摘要",
+        "## 1. 核心观察摘要",
         "",
-        f"- **高危/严重风险比例高达 {high_crit_pct:.1f}%（{high_crit}/{n}）**："
-        "大量热门 MCP Server 在工具实现层直接暴露了无校验的 Shell 执行、文件写删或外网请求原语。",
-        f"- **工具描述/参数校验缺失普遍**：扫描共检出 **{summary['total_findings']}** 条风险信号，"
-        "其中最集中的问题为无约束权限调用与缺少参数输入校验。",
-        "- **高星仓库同样存在显著暴露面**：即使是 `>= 1k★` 的热门项目，"
-        "在默认接入 Agent 时仍缺乏最小权限隔离与响应凭据脱敏保护，"
-        "验证了运行时透明安全网关（`mcp-guard`）的必要性。",
+        f"- **高权限能力暴露比例达 {high_priv_pct:.1f}%（{high_priv}/{n}）**："
+        "大量热门 MCP Server 在实现层直接调用 Shell 执行、文件写删或外网请求原语，"
+        "若直接裸连 Agent 且无网关参数校验与 Taint 约束，将面临较大的二次利用面。",
+        f"- **静态投毒与密钥信号分布**：检出静态投毒类信号涉及 **{poison_repos}/{n}** 个仓库、"
+        f"疑似硬编码密钥信号涉及 **{secret_repos}/{n}** 个仓库"
+        f"（总计 **{summary['total_findings']}** 条静态信号）。",
+        "- **跨 Star 量级普遍存在权限暴露**：覆盖 `>= 30k★`、`15k–30k★` 与 `< 15k★` 三档样本，"
+        "表明高人气仓库同样需要运行时最小权限策略与响应凭据脱敏。",
         "",
-        "## 2. 风险等级分布",
+        "## 2. 综合静态风险等级分布",
         "",
         "![Risk Level Distribution](./assets/risk_distribution.png)",
         "",
@@ -283,7 +293,7 @@ def _render_markdown(summary: dict[str, Any]) -> str:
             "| :--- | :---: | :---: | :---: |",
         ]
     )
-    for tier in (">= 5k★", "1k–5k★", "< 1k★"):
+    for tier in STAR_TIER_ORDER:
         if tier in summary["star_tiers"]:
             t = summary["star_tiers"][tier]
             lines.append(
@@ -369,6 +379,9 @@ def generate_ecosystem_report(
     total_tools = 0
     total_stars = 0
     total_findings = 0
+    high_privilege_repos = 0
+    poisoning_signal_repos = 0
+    secret_signal_repos = 0
 
     for repo, rep in repo_results:
         full_name = repo["full_name"]
@@ -379,6 +392,12 @@ def generate_ecosystem_report(
         total_files += rep.files_scanned
         total_tools += rep.tools_scanned
         total_findings += len(rep.findings)
+        if rep.exposure_level == "high_privilege":
+            high_privilege_repos += 1
+        if rep.poisoning_signals_count > 0:
+            poisoning_signal_repos += 1
+        if rep.secret_signals_count > 0:
+            secret_signal_repos += 1
         risk_counts[rep.risk_level] += 1
         lang_groups[lang].append(rep)
         tier_groups[_star_tier(stars)].append(rep)
@@ -430,6 +449,9 @@ def generate_ecosystem_report(
         "total_files_scanned": total_files,
         "total_tools_scanned": total_tools,
         "total_findings": total_findings,
+        "high_privilege_repos": high_privilege_repos,
+        "poisoning_signal_repos": poisoning_signal_repos,
+        "secret_signal_repos": secret_signal_repos,
         "risk_distribution": {lvl: risk_counts.get(lvl, 0) for lvl in RISK_ORDER},
         "category_prevalence": category_prevalence,
         "rule_prevalence": rule_prevalence,

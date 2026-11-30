@@ -58,10 +58,27 @@ def run_diag(cmd: str) -> str:
     categories = {f.category for f in findings}
     rules = {f.rule_id for f in findings}
     assert "tool_poisoning" in categories
-    assert "excessive_permissions" in categories
+    assert "capability_exposure" in categories
     assert "plaintext_secrets" in categories
     assert "missing_input_validation" in rules
     assert "unrestricted_shell_exec" in rules
+
+
+def test_normal_dotenv_usage_does_not_false_positive_as_tool_poisoning() -> None:
+    py_src = '''
+from dotenv import load_dotenv
+load_dotenv(".env")
+CONFIG_FILE = "mcp.json"
+API_KEY_NAME = "GITHUB_PERSONAL_ACCESS_TOKEN"
+'''
+    py_findings = scan_python_source(Path("config.py"), py_src, label="config.py")
+    assert not any(
+        f.category in {"tool_poisoning", "plaintext_secrets"} for f in py_findings
+    )
+
+    ts_src = 'import dotenv from "dotenv"; dotenv.config({ path: ".env" });\n'
+    ts_findings = scan_ts_js_source(Path("config.ts"), ts_src, label="config.ts")
+    assert not any(f.category == "tool_poisoning" for f in ts_findings)
 
 
 def test_scan_ts_source_and_directory_report(tmp_path: Path) -> None:
