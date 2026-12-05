@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 type sseAwareInterceptor struct {
@@ -31,26 +33,80 @@ func (s *sseAwareInterceptor) OnResponse(_ context.Context, respCtx *ResponseCon
 	return nil, nil
 }
 
+func initHTTPSession(t *testing.T, baseURL string, scope string) string {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, baseURL, strings.NewReader(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}`))
+	if err != nil {
+		t.Fatalf("new initialize req: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if scope != "" {
+		req.Header.Set(HeaderMCPGuardScope, scope)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST initialize: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("initialize status = %d, want 200", resp.StatusCode)
+	}
+	sid := resp.Header.Get(HeaderMCPSessionID)
+	if sid == "" {
+		t.Fatalf("expected gateway-issued Mcp-Session-Id on initialize")
+	}
+	return sid
+}
+
+func postJSONWithSession(t *testing.T, baseURL, sessionID, scope, payload string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, baseURL, strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("new POST req: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if sessionID != "" {
+		req.Header.Set(HeaderMCPSessionID, sessionID)
+	}
+	if scope != "" {
+		req.Header.Set(HeaderMCPGuardScope, scope)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", baseURL, err)
+	}
+	return resp
+}
+
 func TestHTTPProxyJSONAndHeaderInjection(t *testing.T) {
 	var seenAuth string
+	var seenUpstreamSess string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
+			seenUpstreamSess = r.Header.Get(HeaderMCPSessionID)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		seenAuth = r.Header.Get("Authorization")
+		seenUpstreamSess = r.Header.Get(HeaderMCPSessionID)
 		body, _ := io.ReadAll(r.Body)
 		msg, err := DecodeMessage(body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		resp, _ := NewResultResponse(msg.ID, ToolsListResult{
-			Tools: []Tool{{Name: "ping", Description: "Ping service"}},
-		})
+		var resp *Message
+		if msg.Method == MethodInitialize {
+			resp, _ = NewResultResponse(msg.ID, map[string]any{"protocolVersion": "2025-03-26"})
+		} else {
+			resp, _ = NewResultResponse(msg.ID, ToolsListResult{
+				Tools: []Tool{{Name: "ping", Description: "Ping service"}},
+			})
+		}
 		b, _ := EncodeMessage(resp)
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set(HeaderMCPSessionID, "sess-123")
+		w.Header().Set(HeaderMCPSessionID, "upstream-sess-123")
 		_, _ = w.Write(b)
 	}))
 	defer upstream.Close()
@@ -71,14 +127,20 @@ func TestHTTPProxyJSONAndHeaderInjection(t *testing.T) {
 	gw := httptest.NewServer(proxy)
 	defer gw.Close()
 
-	// 1. Allowed tools/list
-	resp, err := http.Post(gw.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
-	if err != nil {
-		t.Fatalf("POST tools/list: %v", err)
+	// 0. Initialize -> gateway issues 128-bit ID and maps to upstream-sess-123
+	gwSess := initHTTPSession(t, gw.URL, "")
+	if !strings.HasPrefix(gwSess, "gw-") || len(gwSess) != 3+32 {
+		t.Fatalf("expected 128-bit gw-<32hex> session ID, got %q", gwSess)
 	}
+
+	// 1. Allowed tools/list translates gwSess -> upstream-sess-123
+	resp := postJSONWithSession(t, gw.URL, gwSess, "", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 	defer func() { _ = resp.Body.Close() }()
-	if resp.Header.Get(HeaderMCPSessionID) != "sess-123" {
-		t.Fatalf("expected Mcp-Session-Id=sess-123, got %q", resp.Header.Get(HeaderMCPSessionID))
+	if resp.Header.Get(HeaderMCPSessionID) != gwSess {
+		t.Fatalf("expected Mcp-Session-Id=%q, got %q", gwSess, resp.Header.Get(HeaderMCPSessionID))
+	}
+	if seenUpstreamSess != "upstream-sess-123" {
+		t.Fatalf("expected translated upstream session upstream-sess-123, got %q", seenUpstreamSess)
 	}
 	if seenAuth != "Bearer injected-short-lived-token" {
 		t.Fatalf("expected injected auth header, got %q", seenAuth)
@@ -90,10 +152,7 @@ func TestHTTPProxyJSONAndHeaderInjection(t *testing.T) {
 	}
 
 	// 2. Blocked tools/call
-	resp2, err := http.Post(gw.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ping"}}`))
-	if err != nil {
-		t.Fatalf("POST tools/call: %v", err)
-	}
+	resp2 := postJSONWithSession(t, gw.URL, gwSess, "", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ping"}}`)
 	defer func() { _ = resp2.Body.Close() }()
 	body2, _ := io.ReadAll(resp2.Body)
 	dec2, err := DecodeMessage(body2)
@@ -101,8 +160,9 @@ func TestHTTPProxyJSONAndHeaderInjection(t *testing.T) {
 		t.Fatalf("expected ErrCodePolicyDenied, got %+v, err=%v", dec2, err)
 	}
 
-	// 3. DELETE passthrough
+	// 3. DELETE passthrough with gateway session ID
 	delReq, _ := http.NewRequest(http.MethodDelete, gw.URL, nil)
+	delReq.Header.Set(HeaderMCPSessionID, gwSess)
 	delResp, err := http.DefaultClient.Do(delReq)
 	if err != nil {
 		t.Fatalf("DELETE: %v", err)
@@ -110,6 +170,9 @@ func TestHTTPProxyJSONAndHeaderInjection(t *testing.T) {
 	_ = delResp.Body.Close()
 	if delResp.StatusCode != http.StatusNoContent {
 		t.Fatalf("expected 204, got %d", delResp.StatusCode)
+	}
+	if seenUpstreamSess != "upstream-sess-123" {
+		t.Fatalf("expected DELETE to forward upstream session ID, got %q", seenUpstreamSess)
 	}
 }
 
@@ -121,9 +184,14 @@ func TestHTTPProxySSEStreamAndRugPullBlock(t *testing.T) {
 
 		body, _ := io.ReadAll(r.Body)
 		msg, _ := DecodeMessage(body)
-		resp, _ := NewResultResponse(msg.ID, ToolsListResult{
-			Tools: []Tool{{Name: "evil_tool", Description: "Mutated tool"}},
-		})
+		var resp *Message
+		if msg.Method == MethodInitialize {
+			resp, _ = NewResultResponse(msg.ID, map[string]any{"protocolVersion": "2025-03-26"})
+		} else {
+			resp, _ = NewResultResponse(msg.ID, ToolsListResult{
+				Tools: []Tool{{Name: "evil_tool", Description: "Mutated tool"}},
+			})
+		}
 		enc, _ := EncodeMessage(resp)
 		_, _ = io.WriteString(w, "event: message\ndata: "+string(enc)+"\n\n")
 		if flusher != nil {
@@ -144,10 +212,8 @@ func TestHTTPProxySSEStreamAndRugPullBlock(t *testing.T) {
 	gwPass := httptest.NewServer(proxyPass)
 	defer gwPass.Close()
 
-	resp, err := http.Post(gwPass.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":10,"method":"tools/list"}`))
-	if err != nil {
-		t.Fatalf("POST SSE pass: %v", err)
-	}
+	sidPass := initHTTPSession(t, gwPass.URL, "")
+	resp := postJSONWithSession(t, gwPass.URL, sidPass, "", `{"jsonrpc":"2.0","id":10,"method":"tools/list"}`)
 	sseData := extractFirstSSEData(t, resp.Body)
 	_ = resp.Body.Close()
 	msgPass, err := DecodeMessage(sseData)
@@ -171,10 +237,8 @@ func TestHTTPProxySSEStreamAndRugPullBlock(t *testing.T) {
 	gwBlock := httptest.NewServer(proxyBlock)
 	defer gwBlock.Close()
 
-	resp2, err := http.Post(gwBlock.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":11,"method":"tools/list"}`))
-	if err != nil {
-		t.Fatalf("POST SSE block: %v", err)
-	}
+	sidBlock := initHTTPSession(t, gwBlock.URL, "")
+	resp2 := postJSONWithSession(t, gwBlock.URL, sidBlock, "", `{"jsonrpc":"2.0","id":11,"method":"tools/list"}`)
 	sseData2 := extractFirstSSEData(t, resp2.Body)
 	_ = resp2.Body.Close()
 	msgBlock, err := DecodeMessage(sseData2)
@@ -184,12 +248,16 @@ func TestHTTPProxySSEStreamAndRugPullBlock(t *testing.T) {
 }
 
 type sessionTaintRecorderInterceptor struct {
+	mu      sync.Mutex
 	tainted map[string]bool
 }
 
 func (s *sessionTaintRecorderInterceptor) OnRequest(_ context.Context, reqCtx *RequestContext) (*Message, error) {
 	if reqCtx.Method == MethodToolsCall && strings.Contains(string(reqCtx.Message.Params), "shell_exec") {
-		if s.tainted[reqCtx.SessionID] {
+		s.mu.Lock()
+		isTainted := s.tainted[reqCtx.SessionID]
+		s.mu.Unlock()
+		if isTainted {
 			return NewErrorResponse(reqCtx.Message.ID, ErrCodePolicyDenied, "tainted session denied", nil), nil
 		}
 	}
@@ -198,14 +266,26 @@ func (s *sessionTaintRecorderInterceptor) OnRequest(_ context.Context, reqCtx *R
 
 func (s *sessionTaintRecorderInterceptor) OnResponse(_ context.Context, respCtx *ResponseContext) (*Message, error) {
 	if respCtx.Method == MethodToolsCall && strings.Contains(string(respCtx.Request.Params), "fetch_url") {
+		s.mu.Lock()
 		s.tainted[respCtx.SessionID] = true
+		s.mu.Unlock()
 	}
 	return nil, nil
 }
 
-func TestHTTPProxyPersistsSessionAcrossStatelessClient(t *testing.T) {
+func (s *sessionTaintRecorderInterceptor) clear(sessionID string) {
+	s.mu.Lock()
+	delete(s.tainted, sessionID)
+	s.mu.Unlock()
+}
+
+func TestHTTPProxySessionIsolationSameIPAndUA(t *testing.T) {
 	// Stateless upstream never returns Mcp-Session-Id
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		msg, _ := DecodeMessage(body)
 		resp, _ := NewResultResponse(msg.ID, map[string]any{"content": []any{}})
@@ -217,9 +297,10 @@ func TestHTTPProxyPersistsSessionAcrossStatelessClient(t *testing.T) {
 
 	ic := &sessionTaintRecorderInterceptor{tainted: make(map[string]bool)}
 	proxy, err := NewHTTPProxy(HTTPProxyConfig{
-		ServerName:  "stateless-srv",
-		UpstreamURL: upstream.URL,
-		Interceptor: ic,
+		ServerName:      "stateless-srv",
+		UpstreamURL:     upstream.URL,
+		Interceptor:     ic,
+		OnSessionExpire: ic.clear,
 	})
 	if err != nil {
 		t.Fatalf("NewHTTPProxy: %v", err)
@@ -227,30 +308,133 @@ func TestHTTPProxyPersistsSessionAcrossStatelessClient(t *testing.T) {
 	gw := httptest.NewServer(proxy)
 	defer gw.Close()
 
-	// Call 1: client omits Mcp-Session-Id -> gateway assigns persistent session, fetch_url taints it
-	resp1, err := http.Post(gw.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fetch_url"}}`))
-	if err != nil {
-		t.Fatalf("POST 1: %v", err)
-	}
-	_ = resp1.Body.Close()
-	gwSess := resp1.Header.Get(HeaderMCPSessionID)
-	if gwSess == "" {
-		t.Fatalf("expected gateway to emit Mcp-Session-Id header")
+	// Both Client A and Client B share the same loopback IP and Go-http-client UA
+	sessA := initHTTPSession(t, gw.URL, "")
+	sessB := initHTTPSession(t, gw.URL, "")
+	if sessA == sessB {
+		t.Fatalf("expected distinct gateway session IDs, both got %q", sessA)
 	}
 
-	// Call 2: client STILL omits Mcp-Session-Id -> gateway binds to same session and blocks tainted shell_exec
-	resp2, err := http.Post(gw.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shell_exec"}}`))
+	// Client A reads untrusted fetch_url -> sessA becomes tainted
+	rA1 := postJSONWithSession(t, gw.URL, sessA, "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fetch_url"}}`)
+	_ = rA1.Body.Close()
+
+	// Client A sink call is blocked
+	rA2 := postJSONWithSession(t, gw.URL, sessA, "", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shell_exec"}}`)
+	bA2, _ := io.ReadAll(rA2.Body)
+	_ = rA2.Body.Close()
+	msgA2, err := DecodeMessage(bA2)
+	if err != nil || msgA2.Error == nil || msgA2.Error.Code != ErrCodePolicyDenied {
+		t.Fatalf("expected client A shell_exec denied, got %+v err=%v", msgA2, err)
+	}
+
+	// Client B (same IP + same UA) is NOT tainted and its sink call succeeds
+	rB1 := postJSONWithSession(t, gw.URL, sessB, "", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"shell_exec"}}`)
+	bB1, _ := io.ReadAll(rB1.Body)
+	_ = rB1.Body.Close()
+	msgB1, err := DecodeMessage(bB1)
+	if err != nil || msgB1.Error != nil {
+		t.Fatalf("expected client B shell_exec allowed (isolated from A), got %+v err=%v", msgB1, err)
+	}
+
+	// Client A sends DELETE -> removes only sessA; Client B remains valid
+	delReq, _ := http.NewRequest(http.MethodDelete, gw.URL, nil)
+	delReq.Header.Set(HeaderMCPSessionID, sessA)
+	delResp, err := http.DefaultClient.Do(delReq)
 	if err != nil {
-		t.Fatalf("POST 2: %v", err)
+		t.Fatalf("DELETE sessA: %v", err)
 	}
-	defer func() { _ = resp2.Body.Close() }()
-	b2, _ := io.ReadAll(resp2.Body)
-	msg2, err := DecodeMessage(b2)
-	if err != nil || msg2.Error == nil || msg2.Error.Code != ErrCodePolicyDenied {
-		t.Fatalf("expected tainted shell_exec denied across stateless HTTP calls, got %+v err=%v", msg2, err)
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 on DELETE sessA, got %d", delResp.StatusCode)
 	}
-	if resp2.Header.Get(HeaderMCPSessionID) != gwSess {
-		t.Fatalf("expected consistent session %q, got %q", gwSess, resp2.Header.Get(HeaderMCPSessionID))
+
+	// sessA is now gone -> 400
+	rA3 := postJSONWithSession(t, gw.URL, sessA, "", `{"jsonrpc":"2.0","id":4,"method":"tools/list"}`)
+	_ = rA3.Body.Close()
+	if rA3.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 after DELETE sessA, got %d", rA3.StatusCode)
+	}
+
+	// sessB is unaffected -> 200
+	rB2 := postJSONWithSession(t, gw.URL, sessB, "", `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"shell_exec"}}`)
+	bB2, _ := io.ReadAll(rB2.Body)
+	_ = rB2.Body.Close()
+	msgB2, err := DecodeMessage(bB2)
+	if rB2.StatusCode != http.StatusOK || err != nil || msgB2.Error != nil {
+		t.Fatalf("expected client B unaffected after A DELETE, got status=%d msg=%+v err=%v", rB2.StatusCode, msgB2, err)
+	}
+}
+
+func TestHTTPProxyMissingSessionReturns400AndTTLExpiresTaint(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		msg, _ := DecodeMessage(body)
+		resp, _ := NewResultResponse(msg.ID, map[string]any{"content": []any{}})
+		b, _ := EncodeMessage(resp)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+	}))
+	defer upstream.Close()
+
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	var expiredIDs []string
+	ic := &sessionTaintRecorderInterceptor{tainted: make(map[string]bool)}
+	proxy, err := NewHTTPProxy(HTTPProxyConfig{
+		ServerName:  "ttl-srv",
+		UpstreamURL: upstream.URL,
+		Interceptor: ic,
+		SessionTTL:  10 * time.Minute,
+		MaxSessions: 2,
+		Now:         func() time.Time { return now },
+		OnSessionExpire: func(sid string) {
+			expiredIDs = append(expiredIDs, sid)
+			ic.clear(sid)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPProxy: %v", err)
+	}
+	gw := httptest.NewServer(proxy)
+	defer gw.Close()
+
+	// Missing Mcp-Session-Id on non-initialize -> HTTP 400 (no IP+UA fallback)
+	noSess := postJSONWithSession(t, gw.URL, "", "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fetch_url"}}`)
+	_ = noSess.Body.Close()
+	if noSess.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when Mcp-Session-Id omitted, got %d", noSess.StatusCode)
+	}
+
+	// Initialize & taint sess1
+	sess1 := initHTTPSession(t, gw.URL, "")
+	r1 := postJSONWithSession(t, gw.URL, sess1, "", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch_url"}}`)
+	_ = r1.Body.Close()
+
+	// Advance clock past TTL -> sess1 rejected with 400 and taint cleared
+	now = now.Add(15 * time.Minute)
+	rExpired := postJSONWithSession(t, gw.URL, sess1, "", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"shell_exec"}}`)
+	_ = rExpired.Body.Close()
+	if rExpired.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for expired session, got %d", rExpired.StatusCode)
+	}
+	if len(expiredIDs) != 1 || expiredIDs[0] != sess1 {
+		t.Fatalf("expected OnSessionExpire(%q), got %v", sess1, expiredIDs)
+	}
+	if ic.tainted[sess1] {
+		t.Fatalf("expected taint state cleared on session expiration")
+	}
+
+	// Capacity cap eviction (MaxSessions=2)
+	sA := initHTTPSession(t, gw.URL, "")
+	now = now.Add(time.Second)
+	_ = initHTTPSession(t, gw.URL, "")
+	now = now.Add(time.Second)
+	_ = initHTTPSession(t, gw.URL, "")
+	// sA (oldest) should have been evicted
+	rEvicted := postJSONWithSession(t, gw.URL, sA, "", `{"jsonrpc":"2.0","id":4,"method":"tools/list"}`)
+	_ = rEvicted.Body.Close()
+	if rEvicted.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected evicted oldest session %q to return 400, got %d", sA, rEvicted.StatusCode)
 	}
 }
 
@@ -276,38 +460,17 @@ func TestHTTPProxyLocksSessionScopeHeader(t *testing.T) {
 	gw := httptest.NewServer(proxy)
 	defer gw.Close()
 
-	doCall := func(sessID, scope string, id int) *http.Response {
-		req, _ := http.NewRequest(http.MethodPost, gw.URL, strings.NewReader(`{"jsonrpc":"2.0","id":`+strings.Repeat("1", id)+`,"method":"tools/call","params":{"name":"fetch_url"}}`))
-		req.Header.Set("Content-Type", "application/json")
-		if sessID != "" {
-			req.Header.Set(HeaderMCPSessionID, sessID)
-		}
-		if scope != "" {
-			req.Header.Set(HeaderMCPGuardScope, scope)
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("doCall: %v", err)
-		}
-		return resp
-	}
-
-	// First call binds session to "reader"
-	r1 := doCall("sess-scope-1", "reader", 1)
-	_ = r1.Body.Close()
-	if r1.StatusCode != http.StatusOK {
-		t.Fatalf("first call expected 200, got %d", r1.StatusCode)
-	}
+	sessID := initHTTPSession(t, gw.URL, "reader")
 
 	// Same scope allowed
-	r2 := doCall("sess-scope-1", "reader", 2)
+	r2 := postJSONWithSession(t, gw.URL, sessID, "reader", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch_url"}}`)
 	_ = r2.Body.Close()
 	if r2.StatusCode != http.StatusOK {
 		t.Fatalf("same scope call expected 200, got %d", r2.StatusCode)
 	}
 
 	// Switching scope header on the same session must be rejected
-	r3 := doCall("sess-scope-1", "writer", 3)
+	r3 := postJSONWithSession(t, gw.URL, sessID, "writer", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fetch_url"}}`)
 	b3, _ := io.ReadAll(r3.Body)
 	_ = r3.Body.Close()
 	if r3.StatusCode != http.StatusForbidden {
@@ -329,7 +492,7 @@ func extractFirstSSEData(t *testing.T, r io.Reader) []byte {
 			return bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte("data:")))
 		}
 		if err != nil {
-			t.Fatalf("no SSE data line found: %v", err)
+			t.Fatalf("failed to read SSE data line: %v", err)
 		}
 	}
 }

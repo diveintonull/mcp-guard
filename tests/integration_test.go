@@ -252,14 +252,20 @@ func TestE2EHTTPAndSSERugPullBlocking(t *testing.T) {
 			gw := httptest.NewServer(proxy)
 			defer gw.Close()
 
+			// 0. Initialize session to obtain gateway-issued Mcp-Session-Id
+			_, sessID := postMCP(t, gw.URL, "", sse, `{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}`)
+			if sessID == "" {
+				t.Fatalf("expected gateway-issued Mcp-Session-Id on initialize")
+			}
+
 			// 1st tools/list -> allowed
-			msg1 := postMCP(t, gw.URL, sse, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+			msg1, _ := postMCP(t, gw.URL, sessID, sse, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 			if msg1.Error != nil {
 				t.Fatalf("expected 1st HTTP tools/list allowed, got %+v", msg1.Error)
 			}
 
 			// 2nd tools/list -> rug pull blocked
-			msg2 := postMCP(t, gw.URL, sse, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+			msg2, _ := postMCP(t, gw.URL, sessID, sse, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 			if msg2.Error == nil || msg2.Error.Code != protocol.ErrCodeLockViolation {
 				t.Fatalf("expected 2nd HTTP tools/list ErrCodeLockViolation, got %+v", msg2)
 			}
@@ -291,13 +297,22 @@ func TestCLILockAndReplayWorkflow(t *testing.T) {
 	}
 }
 
-func postMCP(t *testing.T, url string, sse bool, body string) *protocol.Message {
+func postMCP(t *testing.T, url, sessionID string, sse bool, body string) (*protocol.Message, string) {
 	t.Helper()
-	resp, err := http.Post(url, "application/json", strings.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("new POST %s: %v", url, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if sessionID != "" {
+		req.Header.Set(protocol.HeaderMCPSessionID, sessionID)
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("POST %s: %v", url, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	respSessID := resp.Header.Get(protocol.HeaderMCPSessionID)
 
 	if sse {
 		br := bufio.NewReader(resp.Body)
@@ -310,7 +325,7 @@ func postMCP(t *testing.T, url string, sse bool, body string) *protocol.Message 
 				if dErr != nil {
 					t.Fatalf("decode SSE JSON-RPC: %v", dErr)
 				}
-				return msg
+				return msg, respSessID
 			}
 			if rErr != nil {
 				t.Fatalf("SSE stream ended without data: %v", rErr)
@@ -326,5 +341,5 @@ func postMCP(t *testing.T, url string, sse bool, body string) *protocol.Message 
 	if err != nil {
 		t.Fatalf("decode JSON-RPC: %v (%s)", err, string(b))
 	}
-	return msg
+	return msg, respSessID
 }

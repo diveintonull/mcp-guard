@@ -95,13 +95,27 @@ secrets:
 	defer gw.Close()
 
 	client := gw.Client()
+	initResp, err := client.Post(gw.URL, "application/json", bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}`)))
+	if err != nil {
+		b.Fatal(err)
+	}
+	sessID := initResp.Header.Get(protocol.HeaderMCPSessionID)
+	_, _ = io.Copy(io.Discard, initResp.Body)
+	_ = initResp.Body.Close()
+
 	payload := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"./workspace/app.py"}}}`)
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			resp, err := client.Post(gw.URL, "application/json", bytes.NewReader(payload))
+			req, reqErr := http.NewRequest(http.MethodPost, gw.URL, bytes.NewReader(payload))
+			if reqErr != nil {
+				b.Fatal(reqErr)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(protocol.HeaderMCPSessionID, sessID)
+			resp, err := client.Do(req)
 			if err != nil {
 				b.Fatal(err)
 			}

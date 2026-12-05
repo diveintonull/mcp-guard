@@ -4,46 +4,63 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
 const (
 	HeaderMCPSessionID  = "Mcp-Session-Id"
 	HeaderMCPGuardScope = "Mcp-Guard-Scope"
+
+	defaultHTTPSessionTTL = 30 * time.Minute
+	defaultHTTPMaxSession = 4096
 )
 
 // HTTPProxyConfig configures an MCP Streamable HTTP and SSE transparent proxy.
 type HTTPProxyConfig struct {
-	ServerName     string
-	UpstreamURL    string
-	ListenAddr     string
-	Interceptor    Interceptor
-	HeaderInjector func(server string, h http.Header)
-	Client         *http.Client
-	Logger         *slog.Logger
+	ServerName      string
+	UpstreamURL     string
+	ListenAddr      string
+	Interceptor     Interceptor
+	HeaderInjector  func(server string, h http.Header)
+	Client          *http.Client
+	Logger          *slog.Logger
+	SessionTTL      time.Duration
+	MaxSessions     int
+	OnSessionExpire func(sessionID string)
+	Now             func() time.Time
+}
+
+type httpSession struct {
+	gatewayID  string
+	upstreamID string
+	boundScope string
+	scopeBound bool
+	createdAt  time.Time
+	lastSeen   time.Time
 }
 
 // HTTPProxy intercepts MCP Streamable HTTP (POST JSON / SSE) and SSE (GET) traffic.
 type HTTPProxy struct {
-	cfg            HTTPProxyConfig
-	upstream       *url.URL
-	client         *http.Client
-	ic             Interceptor
-	logger         *slog.Logger
-	sessionSeq     atomic.Uint64
-	sessMu         sync.RWMutex
-	clientSessions map[string]string
-	sessionScopes  map[string]string
+	cfg         HTTPProxyConfig
+	upstream    *url.URL
+	client      *http.Client
+	ic          Interceptor
+	logger      *slog.Logger
+	sessionTTL  time.Duration
+	maxSessions int
+	nowFn       func() time.Time
+	sessMu      sync.Mutex
+	sessions    map[string]*httpSession
 }
 
 // NewHTTPProxy creates an HTTPProxy targeting cfg.UpstreamURL.
@@ -79,14 +96,28 @@ func NewHTTPProxy(cfg HTTPProxyConfig) (*HTTPProxy, error) {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	ttl := cfg.SessionTTL
+	if ttl <= 0 {
+		ttl = defaultHTTPSessionTTL
+	}
+	maxSess := cfg.MaxSessions
+	if maxSess <= 0 {
+		maxSess = defaultHTTPMaxSession
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	return &HTTPProxy{
-		cfg:            cfg,
-		upstream:       u,
-		client:         client,
-		ic:             ic,
-		logger:         logger,
-		clientSessions: make(map[string]string),
-		sessionScopes:  make(map[string]string),
+		cfg:         cfg,
+		upstream:    u,
+		client:      client,
+		ic:          ic,
+		logger:      logger,
+		sessionTTL:  ttl,
+		maxSessions: maxSess,
+		nowFn:       nowFn,
+		sessions:    make(map[string]*httpSession),
 	}, nil
 }
 
@@ -146,14 +177,39 @@ func (p *HTTPProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sessionID := p.resolveSessionID(r)
-
-	boundScope, scopeErr := p.bindOrVerifySessionScope(sessionID, msg.Method, strings.TrimSpace(r.Header.Get(HeaderMCPGuardScope)))
-	if scopeErr != nil {
-		writeJSONResponse(w, http.StatusForbidden, sessionID, NewErrorResponse(msg.ID, ErrCodePolicyDenied, scopeErr.Error(), map[string]any{
-			"rule": "scope_change_rejected",
-		}))
-		return
+	headerScope := strings.TrimSpace(r.Header.Get(HeaderMCPGuardScope))
+	var (
+		sessionID  string
+		upstreamID string
+		boundScope string
+	)
+	if msg.Method == MethodInitialize {
+		var genErr error
+		sessionID, boundScope, genErr = p.createSession(headerScope)
+		if genErr != nil {
+			writeJSONResponse(w, http.StatusInternalServerError, "", NewErrorResponse(msg.ID, ErrCodeInternalError, genErr.Error(), nil))
+			return
+		}
+	} else {
+		reqSessID := strings.TrimSpace(r.Header.Get(HeaderMCPSessionID))
+		if reqSessID == "" {
+			writeJSONResponse(w, http.StatusBadRequest, "", NewErrorResponse(msg.ID, ErrCodeInvalidRequest, "missing Mcp-Session-Id header; initialize session first", nil))
+			return
+		}
+		var lookupErr error
+		var scopeErr error
+		upstreamID, boundScope, lookupErr, scopeErr = p.lookupAndTouchSession(reqSessID, headerScope)
+		if lookupErr != nil {
+			writeJSONResponse(w, http.StatusBadRequest, "", NewErrorResponse(msg.ID, ErrCodeInvalidRequest, lookupErr.Error(), nil))
+			return
+		}
+		if scopeErr != nil {
+			writeJSONResponse(w, http.StatusForbidden, reqSessID, NewErrorResponse(msg.ID, ErrCodePolicyDenied, scopeErr.Error(), map[string]any{
+				"rule": "scope_change_rejected",
+			}))
+			return
+		}
+		sessionID = reqSessID
 	}
 
 	meta := map[string]any{}
@@ -206,6 +262,11 @@ func (p *HTTPProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	copyRequestHeaders(r.Header, upReq.Header)
+	if upstreamID != "" {
+		upReq.Header.Set(HeaderMCPSessionID, upstreamID)
+	} else {
+		upReq.Header.Del(HeaderMCPSessionID)
+	}
 	if upReq.Header.Get("Content-Type") == "" {
 		upReq.Header.Set("Content-Type", "application/json")
 	}
@@ -222,9 +283,8 @@ func (p *HTTPProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = upResp.Body.Close() }()
 	upstreamDuration := time.Since(upStart)
 
-	if upSess := upResp.Header.Get(HeaderMCPSessionID); upSess != "" {
-		sessionID = upSess
-		p.rememberClientSession(r, upSess)
+	if upSess := strings.TrimSpace(upResp.Header.Get(HeaderMCPSessionID)); upSess != "" {
+		p.setUpstreamSessionID(sessionID, upSess)
 	}
 
 	ct := strings.ToLower(upResp.Header.Get("Content-Type"))
@@ -356,9 +416,28 @@ func (p *HTTPProxy) handleSSEResponse(
 }
 
 func (p *HTTPProxy) handlePassthrough(w http.ResponseWriter, r *http.Request) {
+	reqSessID := strings.TrimSpace(r.Header.Get(HeaderMCPSessionID))
+	var upstreamID string
 	if r.Method == http.MethodDelete {
-		p.clearClientSession(r)
+		if reqSessID == "" {
+			http.Error(w, "missing Mcp-Session-Id header", http.StatusBadRequest)
+			return
+		}
+		var ok bool
+		upstreamID, ok = p.deleteSession(reqSessID)
+		if !ok {
+			http.Error(w, "unknown or expired Mcp-Session-Id", http.StatusBadRequest)
+			return
+		}
+	} else if reqSessID != "" {
+		var lookupErr error
+		upstreamID, _, lookupErr, _ = p.lookupAndTouchSession(reqSessID, "")
+		if lookupErr != nil {
+			http.Error(w, lookupErr.Error(), http.StatusBadRequest)
+			return
+		}
 	}
+
 	targetURL := p.resolveTargetURL(r)
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
 	if err != nil {
@@ -366,6 +445,11 @@ func (p *HTTPProxy) handlePassthrough(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	copyRequestHeaders(r.Header, upReq.Header)
+	if upstreamID != "" {
+		upReq.Header.Set(HeaderMCPSessionID, upstreamID)
+	} else {
+		upReq.Header.Del(HeaderMCPSessionID)
+	}
 	if p.cfg.HeaderInjector != nil {
 		p.cfg.HeaderInjector(p.cfg.ServerName, upReq.Header)
 	}
@@ -472,51 +556,129 @@ func copyResponseHeaders(src, dst http.Header) {
 	}
 }
 
-func (p *HTTPProxy) resolveSessionID(r *http.Request) string {
-	if sid := strings.TrimSpace(r.Header.Get(HeaderMCPSessionID)); sid != "" {
-		return sid
+func (p *HTTPProxy) createSession(headerScope string) (string, string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", "", fmt.Errorf("generate session id: %w", err)
 	}
-	key := clientFingerprint(r)
-	p.sessMu.RLock()
-	if existing, ok := p.clientSessions[key]; ok && existing != "" {
-		p.sessMu.RUnlock()
-		return existing
-	}
-	p.sessMu.RUnlock()
+	gwID := "gw-" + hex.EncodeToString(raw[:])
+	now := p.nowFn()
 
+	var expired []string
 	p.sessMu.Lock()
-	defer p.sessMu.Unlock()
-	if existing, ok := p.clientSessions[key]; ok && existing != "" {
-		return existing
+	expired = p.evictExpiredLocked(now)
+	if len(p.sessions) >= p.maxSessions {
+		if evicted := p.evictOldestLocked(); evicted != "" {
+			expired = append(expired, evicted)
+		}
 	}
-	seq := p.sessionSeq.Add(1)
-	sid := fmt.Sprintf("gw-sess-%d", seq)
-	p.clientSessions[key] = sid
-	return sid
+	sess := &httpSession{
+		gatewayID: gwID,
+		createdAt: now,
+		lastSeen:  now,
+	}
+	if headerScope != "" {
+		sess.boundScope = headerScope
+		sess.scopeBound = true
+	}
+	p.sessions[gwID] = sess
+	p.sessMu.Unlock()
+
+	p.notifyExpired(expired)
+	return gwID, sess.boundScope, nil
 }
 
-func (p *HTTPProxy) bindOrVerifySessionScope(sessionID, method, headerScope string) (string, error) {
+func (p *HTTPProxy) lookupAndTouchSession(gwID, headerScope string) (upstreamID string, boundScope string, lookupErr error, scopeErr error) {
+	now := p.nowFn()
+	var expired []string
+
 	p.sessMu.Lock()
-	defer p.sessMu.Unlock()
-
-	existing, bound := p.sessionScopes[sessionID]
-	if !bound {
-		if headerScope != "" {
-			p.sessionScopes[sessionID] = headerScope
-			return headerScope, nil
-		}
-		// Bind root scope on first non-initialize call so a later header cannot escape taint.
-		if method != MethodInitialize {
-			p.sessionScopes[sessionID] = ""
-		}
-		return "", nil
+	sess, ok := p.sessions[gwID]
+	if !ok {
+		p.sessMu.Unlock()
+		return "", "", fmt.Errorf("unknown or expired Mcp-Session-Id %q", gwID), nil
 	}
-
-	// Once a scope is bound to the session, reject any attempt to change it.
-	if headerScope != "" && headerScope != existing {
-		return "", fmt.Errorf("session %q scope is locked to %q; cannot switch to %q", sessionID, scopeLabel(existing), headerScope)
+	if now.Sub(sess.lastSeen) > p.sessionTTL {
+		delete(p.sessions, gwID)
+		expired = append(expired, gwID)
+		p.sessMu.Unlock()
+		p.notifyExpired(expired)
+		return "", "", fmt.Errorf("session %q expired; re-initialize", gwID), nil
 	}
-	return existing, nil
+	sess.lastSeen = now
+	if !sess.scopeBound {
+		sess.boundScope = headerScope
+		sess.scopeBound = true
+	} else if headerScope != "" && headerScope != sess.boundScope {
+		bound := sess.boundScope
+		p.sessMu.Unlock()
+		return "", "", nil, fmt.Errorf("session %q scope is locked to %q; cannot switch to %q", gwID, scopeLabel(bound), headerScope)
+	}
+	upstreamID = sess.upstreamID
+	boundScope = sess.boundScope
+	p.sessMu.Unlock()
+	return upstreamID, boundScope, nil, nil
+}
+
+func (p *HTTPProxy) setUpstreamSessionID(gwID, upstreamID string) {
+	if gwID == "" || upstreamID == "" {
+		return
+	}
+	p.sessMu.Lock()
+	if sess, ok := p.sessions[gwID]; ok {
+		sess.upstreamID = upstreamID
+	}
+	p.sessMu.Unlock()
+}
+
+func (p *HTTPProxy) deleteSession(gwID string) (string, bool) {
+	p.sessMu.Lock()
+	sess, ok := p.sessions[gwID]
+	if !ok {
+		p.sessMu.Unlock()
+		return "", false
+	}
+	upstreamID := sess.upstreamID
+	delete(p.sessions, gwID)
+	p.sessMu.Unlock()
+
+	p.notifyExpired([]string{gwID})
+	return upstreamID, true
+}
+
+func (p *HTTPProxy) evictExpiredLocked(now time.Time) []string {
+	var expired []string
+	for id, sess := range p.sessions {
+		if now.Sub(sess.lastSeen) > p.sessionTTL {
+			delete(p.sessions, id)
+			expired = append(expired, id)
+		}
+	}
+	return expired
+}
+
+func (p *HTTPProxy) evictOldestLocked() string {
+	var oldestID string
+	var oldestTime time.Time
+	for id, sess := range p.sessions {
+		if oldestID == "" || sess.lastSeen.Before(oldestTime) {
+			oldestID = id
+			oldestTime = sess.lastSeen
+		}
+	}
+	if oldestID != "" {
+		delete(p.sessions, oldestID)
+	}
+	return oldestID
+}
+
+func (p *HTTPProxy) notifyExpired(ids []string) {
+	if p.cfg.OnSessionExpire == nil {
+		return
+	}
+	for _, id := range ids {
+		p.cfg.OnSessionExpire(id)
+	}
 }
 
 func scopeLabel(s string) string {
@@ -524,40 +686,6 @@ func scopeLabel(s string) string {
 		return "root"
 	}
 	return s
-}
-
-func (p *HTTPProxy) rememberClientSession(r *http.Request, sessionID string) {
-	if sessionID == "" {
-		return
-	}
-	key := clientFingerprint(r)
-	p.sessMu.Lock()
-	if prev, ok := p.clientSessions[key]; ok && prev != sessionID {
-		if sc, bound := p.sessionScopes[prev]; bound {
-			p.sessionScopes[sessionID] = sc
-			delete(p.sessionScopes, prev)
-		}
-	}
-	p.clientSessions[key] = sessionID
-	p.sessMu.Unlock()
-}
-
-func (p *HTTPProxy) clearClientSession(r *http.Request) {
-	key := clientFingerprint(r)
-	p.sessMu.Lock()
-	if prev, ok := p.clientSessions[key]; ok {
-		delete(p.sessionScopes, prev)
-	}
-	delete(p.clientSessions, key)
-	p.sessMu.Unlock()
-}
-
-func clientFingerprint(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	return host + "|" + r.UserAgent()
 }
 
 func writeJSONResponse(w http.ResponseWriter, status int, sessionID string, msg *Message) {

@@ -249,11 +249,16 @@ func runProxy(args []string) error {
 		if srv == "" {
 			srv = *upstreamURL
 		}
+		var onSessionExpire func(string)
+		if taintTracker != nil {
+			onSessionExpire = taintTracker.ClearSession
+		}
 		proxy, err := protocol.NewHTTPProxy(protocol.HTTPProxyConfig{
-			ServerName:  srv,
-			UpstreamURL: *upstreamURL,
-			ListenAddr:  *listenAddr,
-			Interceptor: chain,
+			ServerName:      srv,
+			UpstreamURL:     *upstreamURL,
+			ListenAddr:      *listenAddr,
+			Interceptor:     chain,
+			OnSessionExpire: onSessionExpire,
 			HeaderInjector: func(server string, h http.Header) {
 				if injErr := broker.InjectHTTPHeaders(server, h); injErr != nil {
 					logger.Warn("vault header injection failed", "server", server, "error", injErr)

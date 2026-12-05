@@ -101,6 +101,7 @@ async def _fire_concurrent(
     total_requests: int,
     concurrency: int,
 ) -> tuple[list[float], float]:
+    init_raw = json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}).encode("utf-8")
     payload = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -108,12 +109,16 @@ async def _fire_concurrent(
         "params": {"name": "read_file", "arguments": {"path": "./workspace/app.py"}},
     }
     raw = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json", "Mcp-Session-Id": "bench-sess"}
+    headers = {"Content-Type": "application/json"}
 
     sem = asyncio.Semaphore(concurrency)
     limits = httpx.Limits(max_connections=concurrency * 2, max_keepalive_connections=concurrency)
 
     async with httpx.AsyncClient(limits=limits, timeout=10.0) as client:
+        init_resp = await client.post(url, content=init_raw, headers=headers)
+        init_resp.raise_for_status()
+        if sid := init_resp.headers.get("Mcp-Session-Id"):
+            headers["Mcp-Session-Id"] = sid
         for _ in range(20):
             r = await client.post(url, content=raw, headers=headers)
             r.raise_for_status()
