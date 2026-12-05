@@ -88,6 +88,7 @@ func runProxy(args []string) error {
 	traceID := fs.String("trace-id", "", "explicit trace_id override")
 	listenAddr := fs.String("listen", ":8080", "http proxy listen address")
 	upstreamURL := fs.String("upstream", "", "upstream MCP HTTP URL (http mode)")
+	scope := fs.String("scope", "", "transport-layer policy scope for stdio mode (must be declared in policy scopes to isolate)")
 	blockPoison := fs.Bool("block-poison", true, "block poisoned tool definitions in tools/list")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -172,11 +173,11 @@ func runProxy(args []string) error {
 			},
 			ScopeResolver: func(reqCtx *protocol.RequestContext) string {
 				if reqCtx != nil && reqCtx.Metadata != nil {
-					if s, _ := reqCtx.Metadata["guard_scope"].(string); s != "" {
-						return s
+					if s, _ := reqCtx.Metadata["guard_scope"].(string); strings.TrimSpace(s) != "" {
+						return strings.TrimSpace(s)
 					}
 				}
-				return os.Getenv("MCP_GUARD_SCOPE")
+				return ""
 			},
 		}
 	}
@@ -230,6 +231,7 @@ func runProxy(args []string) error {
 			Command:     cmdArgs[0],
 			Args:        cmdArgs[1:],
 			Env:         childEnv,
+			Scope:       strings.TrimSpace(*scope),
 			Interceptor: chain,
 			Stderr:      os.Stderr,
 			Logger:      logger,

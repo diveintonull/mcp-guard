@@ -79,6 +79,14 @@ func (e *Engine) Evaluate(sessionID, scopeID, toolName string, rawArgs json.RawM
 	if e.Taint != nil {
 		taint = e.Taint.ScopeLevel(sessionID, scopeID)
 	}
+	if reservedKey, found := findReservedArgKey(rawArgs); found {
+		return Decision{
+			Action: ActionDeny,
+			Rule:   "reserved_arg_rejected",
+			Reason: fmt.Sprintf("reserved argument %q is forbidden in tool arguments", reservedKey),
+			Taint:  taint,
+		}
+	}
 	if e.Config == nil {
 		return Decision{Action: ActionAllow, Rule: "no_policy_configured", Taint: taint}
 	}
@@ -387,30 +395,20 @@ func (p *PolicyInterceptor) OnRequest(ctx context.Context, reqCtx *protocol.Requ
 		reqCtx.Metadata = make(map[string]any)
 	}
 
-	var argScope string
-	if strippedArgs, extractedScope, stripped := extractAndStripScope(params.Arguments); stripped {
-		argScope = extractedScope
-		params.Arguments = strippedArgs
-		if newParams, mErr := json.Marshal(params); mErr == nil {
-			reqCtx.Message.Params = newParams
-		}
-	}
-
 	scopeID := DefaultScope
 	if p.ScopeResolver != nil {
-		if s := p.ScopeResolver(reqCtx); s != "" {
+		if s := strings.TrimSpace(p.ScopeResolver(reqCtx)); s != "" {
 			scopeID = s
 		}
 	}
 	if scopeID == DefaultScope {
-		if metaScope, _ := reqCtx.Metadata["guard_scope"].(string); metaScope != "" {
-			scopeID = metaScope
-		} else if argScope != "" {
-			scopeID = argScope
+		if metaScope, _ := reqCtx.Metadata["guard_scope"].(string); strings.TrimSpace(metaScope) != "" {
+			scopeID = strings.TrimSpace(metaScope)
 		}
 	}
 	if scopeID != DefaultScope && p.Engine.Taint != nil {
-		p.Engine.Taint.EnsureScope(reqCtx.SessionID, scopeID, false)
+		isolated := p.Engine.Config != nil && p.Engine.Config.IsScopeIsolated(scopeID)
+		p.Engine.Taint.EnsureScope(reqCtx.SessionID, scopeID, !isolated)
 	}
 	reqCtx.Metadata["tool_name"] = params.Name
 	reqCtx.Metadata["tool_policy_scope"] = scopeID
@@ -498,6 +496,9 @@ func (p *PolicyInterceptor) OnResponse(ctx context.Context, respCtx *protocol.Re
 	if p.Engine.Config != nil {
 		if tp, ok := p.Engine.Config.Tools[toolName]; ok && tp.TrustLevel == TrustUntrusted {
 			p.Engine.Taint.MarkTainted(respCtx.SessionID, scopeID, toolName, "", "untrusted_tool_output")
+			if scopeID != DefaultScope && !p.Engine.Config.IsScopeIsolated(scopeID) {
+				p.Engine.Taint.MarkTainted(respCtx.SessionID, DefaultScope, toolName, "", "untrusted_tool_output")
+			}
 			if respCtx.Metadata == nil {
 				respCtx.Metadata = make(map[string]any)
 			}
@@ -509,6 +510,9 @@ func (p *PolicyInterceptor) OnResponse(ctx context.Context, respCtx *protocol.Re
 	if p.Engine.SuspiciousResponseHook != nil {
 		if flagged, reason := p.Engine.SuspiciousResponseHook(ctx, toolName, string(respCtx.Response.Result)); flagged {
 			p.Engine.Taint.MarkTainted(respCtx.SessionID, scopeID, toolName, "", reason)
+			if scopeID != DefaultScope && (p.Engine.Config == nil || !p.Engine.Config.IsScopeIsolated(scopeID)) {
+				p.Engine.Taint.MarkTainted(respCtx.SessionID, DefaultScope, toolName, "", reason)
+			}
 			if respCtx.Metadata == nil {
 				respCtx.Metadata = make(map[string]any)
 			}
@@ -757,25 +761,37 @@ func matchPathRule(normPath, pattern string) bool {
 	return false
 }
 
-func extractAndStripScope(rawArgs json.RawMessage) (json.RawMessage, string, bool) {
+func findReservedArgKey(rawArgs json.RawMessage) (string, bool) {
 	if len(rawArgs) == 0 {
-		return rawArgs, "", false
+		return "", false
 	}
-	var obj map[string]any
-	if err := json.Unmarshal(rawArgs, &obj); err != nil || obj == nil {
-		return rawArgs, "", false
+	var v any
+	if err := json.Unmarshal(rawArgs, &v); err != nil {
+		return "", false
 	}
-	rawScope, exists := obj["_mcp_guard_scope"]
-	if !exists {
-		return rawArgs, "", false
+	return walkReservedArgKeys(v)
+}
+
+func walkReservedArgKeys(v any) (string, bool) {
+	switch val := v.(type) {
+	case map[string]any:
+		for k, elem := range val {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk == "_mcp_guard_scope" || strings.HasPrefix(lk, "_mcp_guard_") {
+				return k, true
+			}
+			if found, ok := walkReservedArgKeys(elem); ok {
+				return found, true
+			}
+		}
+	case []any:
+		for _, elem := range val {
+			if found, ok := walkReservedArgKeys(elem); ok {
+				return found, true
+			}
+		}
 	}
-	scopeStr, _ := rawScope.(string)
-	delete(obj, "_mcp_guard_scope")
-	cleaned, err := json.Marshal(obj)
-	if err != nil {
-		return rawArgs, scopeStr, false
-	}
-	return cleaned, strings.TrimSpace(scopeStr), true
+	return "", false
 }
 
 func isUnderAllowedPath(normPath, allowed string) bool {

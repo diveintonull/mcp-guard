@@ -43,6 +43,7 @@ type HTTPProxy struct {
 	sessionSeq     atomic.Uint64
 	sessMu         sync.RWMutex
 	clientSessions map[string]string
+	sessionScopes  map[string]string
 }
 
 // NewHTTPProxy creates an HTTPProxy targeting cfg.UpstreamURL.
@@ -85,6 +86,7 @@ func NewHTTPProxy(cfg HTTPProxyConfig) (*HTTPProxy, error) {
 		ic:             ic,
 		logger:         logger,
 		clientSessions: make(map[string]string),
+		sessionScopes:  make(map[string]string),
 	}, nil
 }
 
@@ -146,9 +148,17 @@ func (p *HTTPProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 
 	sessionID := p.resolveSessionID(r)
 
+	boundScope, scopeErr := p.bindOrVerifySessionScope(sessionID, msg.Method, strings.TrimSpace(r.Header.Get(HeaderMCPGuardScope)))
+	if scopeErr != nil {
+		writeJSONResponse(w, http.StatusForbidden, sessionID, NewErrorResponse(msg.ID, ErrCodePolicyDenied, scopeErr.Error(), map[string]any{
+			"rule": "scope_change_rejected",
+		}))
+		return
+	}
+
 	meta := map[string]any{}
-	if scope := strings.TrimSpace(r.Header.Get(HeaderMCPGuardScope)); scope != "" {
-		meta["guard_scope"] = scope
+	if boundScope != "" {
+		meta["guard_scope"] = boundScope
 	}
 
 	start := time.Now()
@@ -485,12 +495,49 @@ func (p *HTTPProxy) resolveSessionID(r *http.Request) string {
 	return sid
 }
 
+func (p *HTTPProxy) bindOrVerifySessionScope(sessionID, method, headerScope string) (string, error) {
+	p.sessMu.Lock()
+	defer p.sessMu.Unlock()
+
+	existing, bound := p.sessionScopes[sessionID]
+	if !bound {
+		if headerScope != "" {
+			p.sessionScopes[sessionID] = headerScope
+			return headerScope, nil
+		}
+		// Bind root scope on first non-initialize call so a later header cannot escape taint.
+		if method != MethodInitialize {
+			p.sessionScopes[sessionID] = ""
+		}
+		return "", nil
+	}
+
+	// Once a scope is bound to the session, reject any attempt to change it.
+	if headerScope != "" && headerScope != existing {
+		return "", fmt.Errorf("session %q scope is locked to %q; cannot switch to %q", sessionID, scopeLabel(existing), headerScope)
+	}
+	return existing, nil
+}
+
+func scopeLabel(s string) string {
+	if s == "" {
+		return "root"
+	}
+	return s
+}
+
 func (p *HTTPProxy) rememberClientSession(r *http.Request, sessionID string) {
 	if sessionID == "" {
 		return
 	}
 	key := clientFingerprint(r)
 	p.sessMu.Lock()
+	if prev, ok := p.clientSessions[key]; ok && prev != sessionID {
+		if sc, bound := p.sessionScopes[prev]; bound {
+			p.sessionScopes[sessionID] = sc
+			delete(p.sessionScopes, prev)
+		}
+	}
 	p.clientSessions[key] = sessionID
 	p.sessMu.Unlock()
 }
@@ -498,6 +545,9 @@ func (p *HTTPProxy) rememberClientSession(r *http.Request, sessionID string) {
 func (p *HTTPProxy) clearClientSession(r *http.Request) {
 	key := clientFingerprint(r)
 	p.sessMu.Lock()
+	if prev, ok := p.clientSessions[key]; ok {
+		delete(p.sessionScopes, prev)
+	}
 	delete(p.clientSessions, key)
 	p.sessMu.Unlock()
 }

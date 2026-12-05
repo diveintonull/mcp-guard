@@ -254,6 +254,71 @@ func TestHTTPProxyPersistsSessionAcrossStatelessClient(t *testing.T) {
 	}
 }
 
+func TestHTTPProxyLocksSessionScopeHeader(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		msg, _ := DecodeMessage(body)
+		resp, _ := NewResultResponse(msg.ID, map[string]any{"content": []any{}})
+		b, _ := EncodeMessage(resp)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+	}))
+	defer upstream.Close()
+
+	proxy, err := NewHTTPProxy(HTTPProxyConfig{
+		ServerName:  "scope-srv",
+		UpstreamURL: upstream.URL,
+		Interceptor: NoopInterceptor{},
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPProxy: %v", err)
+	}
+	gw := httptest.NewServer(proxy)
+	defer gw.Close()
+
+	doCall := func(sessID, scope string, id int) *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, gw.URL, strings.NewReader(`{"jsonrpc":"2.0","id":`+strings.Repeat("1", id)+`,"method":"tools/call","params":{"name":"fetch_url"}}`))
+		req.Header.Set("Content-Type", "application/json")
+		if sessID != "" {
+			req.Header.Set(HeaderMCPSessionID, sessID)
+		}
+		if scope != "" {
+			req.Header.Set(HeaderMCPGuardScope, scope)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("doCall: %v", err)
+		}
+		return resp
+	}
+
+	// First call binds session to "reader"
+	r1 := doCall("sess-scope-1", "reader", 1)
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusOK {
+		t.Fatalf("first call expected 200, got %d", r1.StatusCode)
+	}
+
+	// Same scope allowed
+	r2 := doCall("sess-scope-1", "reader", 2)
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusOK {
+		t.Fatalf("same scope call expected 200, got %d", r2.StatusCode)
+	}
+
+	// Switching scope header on the same session must be rejected
+	r3 := doCall("sess-scope-1", "writer", 3)
+	b3, _ := io.ReadAll(r3.Body)
+	_ = r3.Body.Close()
+	if r3.StatusCode != http.StatusForbidden {
+		t.Fatalf("scope switch expected 403, got %d (%s)", r3.StatusCode, string(b3))
+	}
+	msg3, decErr := DecodeMessage(b3)
+	if decErr != nil || msg3.Error == nil || msg3.Error.Code != ErrCodePolicyDenied {
+		t.Fatalf("expected ErrCodePolicyDenied on scope switch, got %+v err=%v", msg3, decErr)
+	}
+}
+
 func extractFirstSSEData(t *testing.T, r io.Reader) []byte {
 	t.Helper()
 	br := bufio.NewReader(r)

@@ -28,10 +28,25 @@ const (
 
 // PolicyConfig models the declarative YAML policy configuration for mcp-guard.
 type PolicyConfig struct {
-	Version  string                `yaml:"version"`
-	Defaults DefaultsConfig        `yaml:"defaults"`
-	Tools    map[string]ToolPolicy `yaml:"tools"`
-	Secrets  SecretsConfig         `yaml:"secrets"`
+	Version  string                 `yaml:"version"`
+	Defaults DefaultsConfig         `yaml:"defaults"`
+	Scopes   map[string]ScopePolicy `yaml:"scopes"`
+	Tools    map[string]ToolPolicy  `yaml:"tools"`
+	Secrets  SecretsConfig          `yaml:"secrets"`
+}
+
+// ScopePolicy configures isolation behavior for a named transport-layer scope.
+type ScopePolicy struct {
+	Isolated bool `yaml:"isolated"`
+}
+
+// IsScopeIsolated returns true only when scopeID is explicitly declared isolated in policy.
+func (c *PolicyConfig) IsScopeIsolated(scopeID string) bool {
+	if c == nil || scopeID == "" || scopeID == DefaultScope {
+		return false
+	}
+	sp, ok := c.Scopes[scopeID]
+	return ok && sp.Isolated
 }
 
 // DefaultsConfig defines fallback behavior and global gateway settings.

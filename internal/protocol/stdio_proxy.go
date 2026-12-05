@@ -24,6 +24,7 @@ type StdioProxyConfig struct {
 	Env         []string
 	WorkDir     string
 	SessionID   string
+	Scope       string
 	Interceptor Interceptor
 	Stderr      io.Writer
 	Logger      *slog.Logger
@@ -192,13 +193,17 @@ func (p *StdioProxy) pumpClientToUpstream(ctx context.Context, clientIn io.Reade
 
 func (p *StdioProxy) handleClientMessage(ctx context.Context, msg *Message, clientOut io.Writer, upIn io.Writer) error {
 	start := time.Now()
+	meta := make(map[string]any)
+	if p.cfg.Scope != "" {
+		meta["guard_scope"] = p.cfg.Scope
+	}
 	reqCtx := &RequestContext{
 		SessionID:  p.cfg.SessionID,
 		Server:     p.cfg.ServerName,
 		Method:     msg.Method,
 		Message:    msg.Clone(),
 		ReceivedAt: start,
-		Metadata:   make(map[string]any),
+		Metadata:   meta,
 	}
 
 	blockResp, err := p.ic.OnRequest(ctx, reqCtx)

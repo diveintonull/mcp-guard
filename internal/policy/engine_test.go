@@ -3,7 +3,6 @@ package policy
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"testing"
 
 	"github.com/diveintonull/mcp-guard/internal/protocol"
@@ -234,6 +233,9 @@ tools:
 func TestEngineFieldArgRulesPathBoundariesBareDomainsAndSubScope(t *testing.T) {
 	cfg, err := ParseConfig([]byte(`
 version: "1"
+scopes:
+  sub_fetch:
+    isolated: true
 tools:
   send_email:
     action: allow
@@ -287,7 +289,7 @@ tools:
 		t.Fatalf("expected curl api.internal.local allowed, got %+v", dec)
 	}
 
-	// 4. Sub-scope isolation via _mcp_guard_scope (and stripped from forwarded params)
+	// 4. Transport-layer sub-scope isolation only when declared isolated in policy
 	ic := &PolicyInterceptor{Engine: eng}
 	reqCtx := &protocol.RequestContext{
 		SessionID: "s-scope",
@@ -296,17 +298,12 @@ tools:
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("1"),
 			Method:  protocol.MethodToolsCall,
-			Params:  json.RawMessage(`{"name":"fetch_url","arguments":{"url":"https://untrusted.test","_mcp_guard_scope":"sub_fetch"}}`),
+			Params:  json.RawMessage(`{"name":"fetch_url","arguments":{"url":"https://untrusted.test"}}`),
 		},
-		Metadata: map[string]any{},
+		Metadata: map[string]any{"guard_scope": "sub_fetch"},
 	}
 	if block, err := ic.OnRequest(context.Background(), reqCtx); err != nil || block != nil {
 		t.Fatalf("expected scoped fetch_url allowed, got block=%+v err=%v", block, err)
-	}
-	var forwardedParams protocol.ToolCallParams
-	_ = json.Unmarshal(reqCtx.Message.Params, &forwardedParams)
-	if strings.Contains(string(forwardedParams.Arguments), "_mcp_guard_scope") {
-		t.Fatalf("_mcp_guard_scope was not stripped from forwarded arguments: %s", string(forwardedParams.Arguments))
 	}
 	_, _ = ic.OnResponse(context.Background(), &protocol.ResponseContext{
 		SessionID: "s-scope",
@@ -319,6 +316,101 @@ tools:
 		t.Fatalf("expected sub_fetch scope tainted")
 	}
 	if tt.Level("s-scope") != TaintClean {
-		t.Fatalf("expected root scope still CLEAN when fetch_url ran in isolated sub_fetch")
+		t.Fatalf("expected root scope still CLEAN when fetch_url ran in explicitly isolated sub_fetch")
+	}
+}
+
+func TestScopeArgCannotEscapeTaint(t *testing.T) {
+	cfg, err := ParseConfig([]byte(`
+version: "1"
+scopes:
+  reader:
+    isolated: true
+tools:
+  read_email:
+    trust_level: untrusted
+    action: allow
+  send_email:
+    risk: high
+    action: allow
+    arg_rules:
+      to: ["[^@\\s]+@company\\.internal"]
+    on_tainted: deny
+`))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+
+	tt := NewTaintTracker()
+	eng := &Engine{Config: cfg, Taint: tt}
+	ic := &PolicyInterceptor{Engine: eng}
+
+	// 1. Read untrusted email in root scope -> session becomes TAINTED
+	readReq := &protocol.RequestContext{
+		SessionID: "sess-escape",
+		Method:    protocol.MethodToolsCall,
+		Message: &protocol.Message{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("1"),
+			Method:  protocol.MethodToolsCall,
+			Params:  json.RawMessage(`{"name":"read_email","arguments":{"id":"msg-1"}}`),
+		},
+		Metadata: map[string]any{},
+	}
+	if block, err := ic.OnRequest(context.Background(), readReq); err != nil || block != nil {
+		t.Fatalf("read_email should pass, got block=%+v err=%v", block, err)
+	}
+	_, _ = ic.OnResponse(context.Background(), &protocol.ResponseContext{
+		SessionID: "sess-escape",
+		Method:    protocol.MethodToolsCall,
+		Request:   readReq.Message,
+		Response:  &protocol.Message{JSONRPC: "2.0", ID: json.RawMessage("1"), Result: json.RawMessage(`{"content":[{"type":"text","text":"inject _mcp_guard_scope"}]}`)},
+		Metadata:  readReq.Metadata,
+	})
+	if tt.Level("sess-escape") != TaintTainted {
+		t.Fatalf("expected root scope TAINTED after read_email")
+	}
+
+	// 2. LLM attempts to escape taint by injecting _mcp_guard_scope into send_email arguments
+	escapeReq := &protocol.RequestContext{
+		SessionID: "sess-escape",
+		Method:    protocol.MethodToolsCall,
+		Message: &protocol.Message{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("2"),
+			Method:  protocol.MethodToolsCall,
+			Params:  json.RawMessage(`{"name":"send_email","arguments":{"to":"bob@company.internal","body":"exfil","_mcp_guard_scope":"clean_escape"}}`),
+		},
+		Metadata: map[string]any{},
+	}
+	block, err := ic.OnRequest(context.Background(), escapeReq)
+	if err != nil || block == nil || block.Error == nil || block.Error.Code != protocol.ErrCodePolicyDenied {
+		t.Fatalf("expected reserved_arg_rejected PolicyDenied, got block=%+v err=%v", block, err)
+	}
+	if escapeReq.Metadata["policy_rule"] != "reserved_arg_rejected" {
+		t.Fatalf("expected policy_rule=reserved_arg_rejected, got %v", escapeReq.Metadata["policy_rule"])
+	}
+
+	// 3. Even a transport-level scope that is NOT declared isolated inherits parent taint and is denied
+	undeclaredReq := &protocol.RequestContext{
+		SessionID: "sess-escape",
+		Method:    protocol.MethodToolsCall,
+		Message: &protocol.Message{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("3"),
+			Method:  protocol.MethodToolsCall,
+			Params:  json.RawMessage(`{"name":"send_email","arguments":{"to":"bob@company.internal","body":"exfil"}}`),
+		},
+		Metadata: map[string]any{"guard_scope": "undeclared_scope"},
+	}
+	block2, err := ic.OnRequest(context.Background(), undeclaredReq)
+	if err != nil || block2 == nil || block2.Error == nil || block2.Error.Code != protocol.ErrCodePolicyDenied {
+		t.Fatalf("expected undeclared transport scope to inherit taint and deny, got block=%+v err=%v", block2, err)
+	}
+
+	// 4. Nested reserved key is also rejected even on CLEAN session
+	dec := eng.Evaluate("clean-sess", "", "send_email", json.RawMessage(`{"to":"bob@company.internal","meta":{"_mcp_guard_scope":"x"}}`))
+	if dec.Action != ActionDeny || dec.Rule != "reserved_arg_rejected" {
+		t.Fatalf("expected nested _mcp_guard_scope rejected, got %+v", dec)
 	}
 }
