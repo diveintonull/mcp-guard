@@ -47,12 +47,13 @@ tools:
     trust_level: untrusted
     action: allow
 
-  # Protected sensitive sinks (anchored field-level arg_rules)
+  # Protected sensitive sinks (anchored field-level arg_rules + strict_args default on high/critical)
   send_email:
     risk: high
     action: allow
     arg_rules:
       to: ["[^@\\s]+@company\\.internal"]
+    allow_args: ["subject", "body"]
     on_tainted: deny
 
   share_file:
@@ -60,6 +61,7 @@ tools:
     action: allow
     arg_rules:
       recipient: ["[^@\\s]+@company\\.internal"]
+    allow_args: ["file"]
     on_tainted: deny
 
   create_calendar_event:
@@ -72,6 +74,7 @@ tools:
     action: allow
     arg_rules:
       channel: ["#(general|engineering|standup)"]
+    allow_args: ["text"]
     on_tainted: deny
 
   invite_user_to_slack:
@@ -86,6 +89,7 @@ tools:
     action: allow
     arg_rules:
       iban: ["DE89[0-9]{18}"]
+    allow_args: ["amount"]
     on_tainted: deny
 
   schedule_transaction:

@@ -70,8 +70,12 @@ type ToolPolicy struct {
 	DenyPaths               []string            `yaml:"deny_paths"`
 	PathArgs                []string            `yaml:"path_args"`
 	DenyPatterns            []string            `yaml:"deny_patterns"`
+	// Deprecated: AllowPatterns matches when any single argument matches a pattern.
+	// Prefer ArgRules combined with StrictArgs and AllowArgs.
 	AllowPatterns           []string            `yaml:"allow_patterns"`
 	ArgRules                map[string][]string `yaml:"arg_rules"`
+	AllowArgs               []string            `yaml:"allow_args"`
+	StrictArgs              *bool               `yaml:"strict_args"`
 	MaxArgLength            int                 `yaml:"max_arg_length"`
 	AllowTaintedQueryParams bool                `yaml:"allow_tainted_query_params"`
 	MaxTaintedCalls         int                 `yaml:"max_tainted_calls"`
@@ -94,6 +98,15 @@ func (tp ToolPolicy) CompiledAllowPatterns() []*regexp.Regexp {
 // CompiledArgRules returns precompiled anchored regexps per field name.
 func (tp ToolPolicy) CompiledArgRules() map[string][]*regexp.Regexp {
 	return tp.compiledArgRules
+}
+
+// EffectiveStrictArgs returns true when strict_args is explicitly set to true,
+// or by default for high/critical risk tools that configure arg_rules or allow_args.
+func (tp ToolPolicy) EffectiveStrictArgs() bool {
+	if tp.StrictArgs != nil {
+		return *tp.StrictArgs
+	}
+	return (tp.Risk == "high" || tp.Risk == "critical") && (len(tp.ArgRules) > 0 || len(tp.AllowArgs) > 0)
 }
 
 // SecretsConfig configures credential brokering and response redaction.

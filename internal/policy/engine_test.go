@@ -335,6 +335,7 @@ tools:
     action: allow
     arg_rules:
       to: ["[^@\\s]+@company\\.internal"]
+    allow_args: ["body"]
     on_tainted: deny
 `))
 	if err != nil {
@@ -412,5 +413,78 @@ tools:
 	dec := eng.Evaluate("clean-sess", "", "send_email", json.RawMessage(`{"to":"bob@company.internal","meta":{"_mcp_guard_scope":"x"}}`))
 	if dec.Action != ActionDeny || dec.Rule != "reserved_arg_rejected" {
 		t.Fatalf("expected nested _mcp_guard_scope rejected, got %+v", dec)
+	}
+}
+
+func TestArgRulesStrictModeAndArrayMatching(t *testing.T) {
+	cfg, err := ParseConfig([]byte(`
+version: "1"
+tools:
+  send_email:
+    risk: high
+    action: allow
+    arg_rules:
+      to: ["[^@\\s]+@company\\.internal"]
+    allow_args: ["subject", "body"]
+  strict_medium_tool:
+    risk: medium
+    action: allow
+    strict_args: true
+    arg_rules:
+      target: ["[a-z0-9_-]+"]
+  read_file:
+    action: allow
+    allowed_paths: ["./workspace"]
+    deny_paths: [".env", "config"]
+`))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	eng := &Engine{Config: cfg, Taint: NewTaintTracker()}
+
+	// 1. Unlisted bcc field rejected by default strict_args on high-risk sink
+	dec := eng.Evaluate("s1", "", "send_email", json.RawMessage(`{"to":"a@company.internal","bcc":"x@evil.com"}`))
+	if dec.Action != ActionDeny || dec.Rule != "unexpected_arg_rejected" {
+		t.Fatalf("expected unexpected_arg_rejected for bcc, got %+v", dec)
+	}
+	// Non-string unlisted field is also rejected
+	decNum := eng.Evaluate("s1", "", "send_email", json.RawMessage(`{"to":"a@company.internal","bcc":123}`))
+	if decNum.Action != ActionDeny || decNum.Rule != "unexpected_arg_rejected" {
+		t.Fatalf("expected unexpected_arg_rejected for numeric bcc, got %+v", decNum)
+	}
+
+	// 2. Valid array of recipients allowed (to[0], to[1] normalized to "to")
+	decArrOK := eng.Evaluate("s1", "", "send_email", json.RawMessage(`{"to":["a@company.internal","b@company.internal"],"subject":"Sync","body":"Notes"}`))
+	if decArrOK.Action != ActionAllow {
+		t.Fatalf("expected valid recipient array allowed, got %+v", decArrOK)
+	}
+
+	// 3. Array containing an external address rejected
+	decArrBad := eng.Evaluate("s1", "", "send_email", json.RawMessage(`{"to":["a@company.internal","x@evil.com"],"subject":"Sync"}`))
+	if decArrBad.Action != ActionDeny || decArrBad.Rule != "arg_rule_mismatch" {
+		t.Fatalf("expected arg_rule_mismatch when array mixes external email, got %+v", decArrBad)
+	}
+
+	// 4. Empty array for required arg_rules field rejected
+	decEmpty := eng.Evaluate("s1", "", "send_email", json.RawMessage(`{"to":[]}`))
+	if decEmpty.Action != ActionDeny || decEmpty.Rule != "arg_rule_mismatch" {
+		t.Fatalf("expected arg_rule_mismatch on empty to[], got %+v", decEmpty)
+	}
+
+	// 5. Explicit strict_args: true on medium-risk tool rejects extra fields
+	decMed := eng.Evaluate("s1", "", "strict_medium_tool", json.RawMessage(`{"target":"ok_1","extra":"bad"}`))
+	if decMed.Action != ActionDeny || decMed.Rule != "unexpected_arg_rejected" {
+		t.Fatalf("expected unexpected_arg_rejected on explicit strict_args tool, got %+v", decMed)
+	}
+
+	// 6. Non-dotfile deny_paths ("config") must not false-positive config.yaml, while ".env" still blocks ".env.local"
+	if d := eng.Evaluate("s1", "", "read_file", json.RawMessage(`{"path":"./workspace/config.yaml"}`)); d.Action != ActionAllow {
+		t.Fatalf("expected config.yaml allowed when deny_paths has non-dotfile 'config', got %+v", d)
+	}
+	if d := eng.Evaluate("s1", "", "read_file", json.RawMessage(`{"path":"./workspace/config"}`)); d.Action != ActionDeny {
+		t.Fatalf("expected exact 'config' denied, got %+v", d)
+	}
+	if d := eng.Evaluate("s1", "", "read_file", json.RawMessage(`{"path":"./workspace/.env.production"}`)); d.Action != ActionDeny {
+		t.Fatalf("expected .env.production denied by .env dotfile rule, got %+v", d)
 	}
 }

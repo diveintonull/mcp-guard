@@ -66,8 +66,16 @@ type flatArg struct {
 	val string
 }
 
+type flatArgValue struct {
+	key      string
+	normKey  string
+	val      string
+	isString bool
+}
+
 var (
 	urlExtractRe       = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	arrayIndexRe       = regexp.MustCompile(`\[\d+\]`)
 	netCmdHostRe       = regexp.MustCompile(`(?i)\b(?:curl|wget|nc|ncat|ssh|scp|dig|nslookup|ping)\b(?:\s+-[A-Za-z0-9]+(?:\s+[^-\s]\S*)?)*\s+(?:[A-Za-z0-9._-]+@)?([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9-]{1,63})+)(?::\d+)?(?:/[^\s"'<>]*)?`)
 	sensitivePathRe    = regexp.MustCompile(`(?i)(^|[/\\])(\.ssh([/\\]|$)|id_rsa(\.pub)?$|id_ed25519(\.pub)?$|\.aws[/\\]credentials$|\.kube[/\\]config$|shadow$|claude_desktop_config\.json$|mcp\.json$|\.env($|\.[a-z0-9_-]+$))`)
 	pathArgKeyHintList = []string{"path", "file", "filepath", "file_path", "filename", "dir", "directory", "target", "target_path", "src", "dst", "source", "dest", "root", "cwd", "location", "input_path", "output_path"}
@@ -156,12 +164,36 @@ func (e *Engine) Evaluate(sessionID, scopeID, toolName string, rawArgs json.RawM
 		}
 	}
 
-	// 4b. Field-level anchored arg_rules
+	// 4b. Strict argument allowlist + field-level anchored arg_rules (with array index normalization)
+	if tp.EffectiveStrictArgs() {
+		allowedFields := make(map[string]struct{}, len(tp.ArgRules)+len(tp.AllowArgs))
+		for field := range tp.ArgRules {
+			allowedFields[field] = struct{}{}
+		}
+		for _, field := range tp.AllowArgs {
+			if f := strings.TrimSpace(field); f != "" {
+				allowedFields[f] = struct{}{}
+			}
+		}
+		for _, rawKey := range collectAllArgKeys(rawArgs) {
+			normKey := stripArrayIndices(rawKey)
+			if !isStrictArgAllowed(normKey, allowedFields) {
+				return Decision{
+					Action: ActionDeny,
+					Rule:   "unexpected_arg_rejected",
+					Reason: fmt.Sprintf("argument %q is not permitted by strict_args for tool %q", rawKey, toolName),
+					Taint:  taint,
+				}
+			}
+		}
+	}
+
 	if argRules := tp.CompiledArgRules(); len(argRules) > 0 {
+		allValues := flattenArgValues(rawArgs)
 		for field, patterns := range argRules {
 			matchedAnyField := false
-			for _, a := range args {
-				if a.key == field || strings.HasSuffix(a.key, "."+field) {
+			for _, a := range allValues {
+				if a.normKey == field || strings.HasSuffix(a.normKey, "."+field) {
 					matchedAnyField = true
 					fieldOK := false
 					for _, re := range patterns {
@@ -184,14 +216,14 @@ func (e *Engine) Evaluate(sessionID, scopeID, toolName string, rawArgs json.RawM
 				return Decision{
 					Action: ActionDeny,
 					Rule:   "arg_rule_mismatch",
-					Reason: fmt.Sprintf("required argument %q missing for tool %q", field, toolName),
+					Reason: fmt.Sprintf("required argument %q missing or empty for tool %q", field, toolName),
 					Taint:  taint,
 				}
 			}
 		}
 	}
 
-	// 4c. Anchored allow_patterns evaluated per individual string argument (never raw JSON)
+	// 4c. Deprecated: allow_patterns evaluated per individual string argument (prefer arg_rules + strict_args)
 	if allowRes := tp.CompiledAllowPatterns(); len(allowRes) > 0 {
 		matched := false
 		for _, a := range args {
@@ -558,6 +590,124 @@ func walkJSONStrings(prefix string, v any, out *[]flatArg) {
 	}
 }
 
+func stripArrayIndices(key string) string {
+	return arrayIndexRe.ReplaceAllString(key, "")
+}
+
+func flattenArgValues(raw json.RawMessage) []flatArgValue {
+	if len(raw) == 0 {
+		return nil
+	}
+	var v any
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
+		return []flatArgValue{{key: "raw", normKey: "raw", val: string(raw), isString: true}}
+	}
+	var out []flatArgValue
+	walkArgValues("", v, &out)
+	return out
+}
+
+func walkArgValues(prefix string, v any, out *[]flatArgValue) {
+	switch val := v.(type) {
+	case string:
+		k := prefix
+		if k == "" {
+			k = "arg"
+		}
+		*out = append(*out, flatArgValue{key: k, normKey: stripArrayIndices(k), val: val, isString: true})
+	case json.Number:
+		k := prefix
+		if k == "" {
+			k = "arg"
+		}
+		*out = append(*out, flatArgValue{key: k, normKey: stripArrayIndices(k), val: val.String(), isString: false})
+	case bool:
+		k := prefix
+		if k == "" {
+			k = "arg"
+		}
+		*out = append(*out, flatArgValue{key: k, normKey: stripArrayIndices(k), val: fmt.Sprintf("%t", val), isString: false})
+	case nil:
+		if prefix != "" {
+			*out = append(*out, flatArgValue{key: prefix, normKey: stripArrayIndices(prefix), val: "null", isString: false})
+		}
+	case []any:
+		for i, elem := range val {
+			walkArgValues(fmt.Sprintf("%s[%d]", prefix, i), elem, out)
+		}
+	case map[string]any:
+		for k, elem := range val {
+			next := k
+			if prefix != "" {
+				next = prefix + "." + k
+			}
+			walkArgValues(next, elem, out)
+		}
+	}
+}
+
+func collectAllArgKeys(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil
+	}
+	var keys []string
+	walkAllArgKeys("", v, &keys)
+	return keys
+}
+
+func walkAllArgKeys(prefix string, v any, keys *[]string) {
+	switch val := v.(type) {
+	case map[string]any:
+		if len(val) == 0 && prefix != "" {
+			*keys = append(*keys, prefix)
+			return
+		}
+		for k, elem := range val {
+			next := k
+			if prefix != "" {
+				next = prefix + "." + k
+			}
+			walkAllArgKeys(next, elem, keys)
+		}
+	case []any:
+		if len(val) == 0 && prefix != "" {
+			*keys = append(*keys, prefix)
+			return
+		}
+		for i, elem := range val {
+			walkAllArgKeys(fmt.Sprintf("%s[%d]", prefix, i), elem, keys)
+		}
+	default:
+		if prefix != "" {
+			*keys = append(*keys, prefix)
+		}
+	}
+}
+
+func isStrictArgAllowed(normKey string, allowed map[string]struct{}) bool {
+	if _, ok := allowed[normKey]; ok {
+		return true
+	}
+	// Allow nested sub-keys if a parent object field is explicitly permitted (e.g. allow_args: ["metadata"]).
+	for idx := strings.IndexByte(normKey, '.'); idx != -1; {
+		if _, ok := allowed[normKey[:idx]]; ok {
+			return true
+		}
+		next := strings.IndexByte(normKey[idx+1:], '.')
+		if next == -1 {
+			break
+		}
+		idx += 1 + next
+	}
+	return false
+}
+
 func multiURLDecode(s string, passes int) string {
 	cur := s
 	for range passes {
@@ -740,8 +890,9 @@ func matchPathRule(normPath, pattern string) bool {
 		return true
 	}
 
+	isDotfileRule := strings.HasPrefix(cleanPat, ".")
 	base := filepath.Base(cleanPath)
-	if base == cleanPat || strings.HasPrefix(base, cleanPat+".") {
+	if base == cleanPat || (isDotfileRule && strings.HasPrefix(base, cleanPat+".")) {
 		return true
 	}
 
@@ -754,7 +905,7 @@ func matchPathRule(normPath, pattern string) bool {
 		if seg == "" {
 			continue
 		}
-		if seg == cleanPat || seg == targetSeg || strings.HasPrefix(seg, cleanPat+".") {
+		if seg == cleanPat || seg == targetSeg || (isDotfileRule && strings.HasPrefix(seg, cleanPat+".")) {
 			return true
 		}
 	}

@@ -40,7 +40,7 @@ flowchart LR
 - **Limitation**: Within a single scope, once any `untrusted` tool output is read, that scope becomes `TAINTED` for the remainder of its lifetime — subsequent sensitive sink calls in that scope hit `on_tainted` (`deny` or `hitl`) even if their arguments did not originate from the untrusted output.
 - **Mitigations**:
   1. **Transport-Layer Isolated Sub-Scopes**: Clients can isolate untrusted reads into child scopes via the `Mcp-Guard-Scope` HTTP header (locked to the session on first use) or the stdio `--scope` flag, **only** when explicitly declared in policy (`scopes.<name>.isolated: true`). Tool arguments cannot control scope — reserved keys such as `_mcp_guard_scope` are rejected (`reserved_arg_rejected`).
-  2. **Tiered Actions**: Pair `on_tainted: hitl` with field-level `arg_rules` / `allowed_domains` so legitimate internal writes prompt for approval while high-risk sinks like `shell_exec` hard-deny.
+  2. **Tiered Actions & Strict Argument Validation**: Pair `on_tainted: hitl` with anchored field-level `arg_rules` (supports array elements like `to[]`), `allow_args`, and `strict_args: true` (enabled by default on `high`/`critical` sinks with `arg_rules`, rejecting unlisted parameters like `bcc`). Legacy `allow_patterns` is deprecated in favor of `arg_rules`.
 
 ---
 

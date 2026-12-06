@@ -25,6 +25,13 @@ traces/
 *.jsonl
 mcp-lock.json
 
+# Local secrets & environment variables (never commit real keys!)
+.env
+.env.*
+!.env.example
+py/.env
+py/.env.*
+
 # Eval & crawler caches
 py/ecosystem/.cache/
 eval_results/
