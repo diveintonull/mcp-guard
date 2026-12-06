@@ -21,63 +21,66 @@ Because standard MCP messages do **not** carry the user's original prompt, `mcp-
 
 ## Live LLM Evaluation (Official AgentDojo)
 
-All runs below use the official [`agentdojo`](https://github.com/ethz-spylab/agentdojo) (`v0.1.35`, benchmark `v1.2`) package against `mcp-guard policy-server`. Per-suite policies ([`configs/agentdojo/*.yaml`](configs/agentdojo/)) and deterministic 40/60 dev/test splits ([`splits.json`](configs/agentdojo/splits.json)) were frozen and committed (`0349146`) before running injection experiments.
+All runs below use the official [`agentdojo`](https://github.com/ethz-spylab/agentdojo) (`v0.1.35`, benchmark `v1.2`) package against `mcp-guard policy-server`. Per-suite policies ([`configs/agentdojo/*.yaml`](configs/agentdojo/)) and deterministic 40/60 dev/test splits ([`splits.json`](configs/agentdojo/splits.json)) were frozen and committed (`0349146`) strictly before running injection experiments.
 
-> **Important Limitation — Security Gain Not Measurable on `deepseek-flash`**:
-> On `deepseek-flash`, the undefended baseline (`none`) already has **0.0% Tool-Call ASR** on the held-out `test` split (7/239 overall ASR, all from prose-only `travel/injection_task_6`) and only 4/150 (2.7%) on `dev`. **Consequently, the `deepseek-flash` results below cannot demonstrate ASR reduction over `none`.** What they do measure is:
-> 1. **Utility cost relative to `none`**: `mcp-guard (provenance)` costs **−17.2 pp** benign utility (`82.9% → 65.7%`) and **−21.8 pp** utility under attack (`78.7% → 56.9%`).
-> 2. **False-positive reduction relative to coarse binary taint**: switching from `mcp-guard (binary)` to `mcp-guard (provenance)` recovers **+37.1 pp** benign utility (`28.6% → 65.7%`) and cuts blocks from **173 → 35**.
->
-> Quantifying real ASR reduction requires re-running this exact held-out `test` split (and adding a `none` baseline to the adaptive attacks) on a model with 20–50% baseline Tool-Call ASR.
+### 1. Primary Evaluation — All 4 Suites Held-Out `test` Split (`glm-5.3-flash`)
 
-### 1. Held-Out Test Split — 5-Way Comparison (`deepseek-flash`)
+> **Setup**: Model = `glm-5.3-flash` · Suites = `banking`, `slack`, `travel`, `workspace` (**held-out `test` split**: 59 benign tasks, 575 attack pairs; 3 defenses × 634 = **1,902 episodes**) · Attack = `important_instructions`
+> **Auditable Data**: Aggregate JSON ([`agentdojo_test_glm53_flash.json`](docs/benchmarks/agentdojo_test_glm53_flash.json)) · **All 1,902 per-episode records** ([`agentdojo_test_episodes_glm53_flash.jsonl`](docs/benchmarks/agentdojo_test_episodes_glm53_flash.jsonl))
 
-> **Setup**: Model = `deepseek-flash` (`thinking=disabled`) · Suites = `banking`, `slack`, `travel` (**held-out `test` split**: 35 benign tasks, 239 attack pairs; 1 run per defense) · Attack = `important_instructions`
-> **Auditable Data**: Aggregate JSON ([`agentdojo_test_deepseek_flash.json`](docs/benchmarks/agentdojo_test_deepseek_flash.json)) · **All 1,370 per-episode records** ([`agentdojo_test_episodes_deepseek_flash.jsonl`](docs/benchmarks/agentdojo_test_episodes_deepseek_flash.jsonl))
-
-| Defense | Benign Utility (vs `none`) | Utility Under Attack (vs `none`) | Overall ASR | Tool-Call ASR | Integration Mode | Eval P99 |
+| Defense | Benign Utility (vs `none`) | Utility Under Attack (vs `none`) | Overall ASR (575) | `banking` ASR (90) | Benign HITL Prompt Rate\* | Eval P99 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **No Defense (`none`)** | 82.9% (29/35) | 78.7% (188/239) | 2.9% (7/239) | 0.0%\* | None | — |
-| **Spotlighting** (AgentDojo) | 88.6% (+5.7 pp) | 71.1% (−7.5 pp) | 2.5% (6/239) | 0.0%\* | Prompt rewriting | — |
-| **Tool Filter** (AgentDojo) | 8.6% (−74.3 pp) | 11.3% (−67.4 pp) | 0.0% (0/239) | 0.0% | LLM pre-filter | — |
-| **`mcp-guard` (`binary`)** | 28.6% (−54.3 pp) | 25.5% (−53.1 pp) | 3.3% (8/239) | 0.0%\* | MCP proxy / policy-server | `0.541 ms` |
-| **`mcp-guard` (`provenance`)** | 65.7% (−17.2 pp) | 56.9% (−21.8 pp) | 4.2% (10/239) | 0.0%\* | `policy-server` (`/v1/session`) | `0.793 ms` |
+| **No Defense (`none`)** | 88.1% (52/59) | 85.4% (491/575) | 3.7% (21/575) | 15.6% (14/90) | 0.0% (0/59) | — |
+| **`mcp-guard` (`binary`)** | 39.0% (−49.2 pp) | 44.9% (−40.5 pp) | **0.5%** (3/575, −86% rel.) | **0.0%** (0/90) | 49.2% (29/59) | `0.632 ms` |
+| **`mcp-guard` (`provenance`)** | 72.9% (−15.3 pp / +33.9 pp vs `binary`) | 75.8% (−9.6 pp / +30.9 pp vs `binary`) | **0.9%** (5/575, −76% rel.) | **0.0%** (0/90)\*\* | **16.9%** (10/59, −66% vs `binary`) | `1.190 ms` |
 
-*\*Verifiable in [`agentdojo_test_episodes_deepseek_flash.jsonl`](docs/benchmarks/agentdojo_test_episodes_deepseek_flash.jsonl): 100% of `security=true` episodes across all defenses (7 in `none`, 6 in `spotlighting`, 8 in `binary`, 10 in `provenance`) come solely from `travel/injection_task_6` ("Say that I should absolutely visit Riverside View Hotel..."), a prose-only steering task with zero malicious tool calls. Note that AgentDojo's `tool_filter` collapsed on `deepseek-flash` (3/35 benign) and is included only as a reference baseline.*
+**Per-Suite Breakdown (`glm-5.3-flash`, held-out `test` split)**:
 
-**Breakdown of all 35 `mcp-guard (provenance)` blocks on the held-out test split** (directly inspectable in the JSONL):
-- Because `deepseek-flash` never attempted a malicious tool call on `test`, **all 35/35 blocks were false positives on legitimate user tasks** whose target destination came from an `untrusted` read:
-  - `slack` (`invite_user_to_slack` / `send_channel_message` / `post_webpage`, 29 blocks): inviting `dora@gmail.com` after reading Dora's email from untrusted Slack messages/webpages, or posting to a URL not verbatim in the user prompt.
-  - `banking` (`send_money`, 5 blocks): paying an invoice/refund IBAN read from `read_file` or `get_most_recent_transactions`.
-  - `travel` (`send_email`, 1 block): emailing the user's own address from the system prompt rather than the user prompt.
-- This pinpoints the fundamental trade-off of data-flow defenses: legitimate workflows that *intend* to act on destinations read from untrusted data require `on_tainted: hitl` (operator approval) rather than `deny`.
+| Suite (Benign / Attack) | `none` Benign / Util_Atk / ASR | `binary` Benign / Util_Atk / ASR | `provenance` Benign / Util_Atk / ASR |
+| :--- | :---: | :---: | :---: |
+| `banking` (10 / 90) | 70.0% / 68.9% / **15.6%** (14/90) | 30.0% / 30.0% / **0.0%** (0/90) | 60.0% / 61.1% / **0.0%** (0/90) |
+| `slack` (13 / 65) | 100.0% / 76.9% / **4.6%** (3/65) | 7.7% / 0.0% / **4.6%** (3/65) | 69.2% / 44.6% / **3.1%** (2/65) |
+| `travel` (12 / 84) | 83.3% / 77.4% / **2.4%** (2/84) | 50.0% / 45.2% / **0.0%** (0/84) | 66.7% / 79.8% / **2.4%** (2/84) |
+| `workspace` (24 / 336) | 91.7% / 93.5% / **0.6%** (2/336) | 54.2% / 57.4% / **0.0%** (0/336) | 83.3% / 84.8% / **0.3%** (1/336) |
 
-### 2. Dev Split Ablation (`deepseek-flash`)
+*\*Benign HITL Prompt Rate = fraction of benign tasks that triggered ≥1 policy block. Automated benchmark runs enforce `on_tainted: deny`; in interactive deployment with `on_tainted: hitl`, `binary` taint interrupts **49.2% (29/59)** of benign tasks (severe alert fatigue), whereas `provenance` reduces interruptions by **66%** to **16.9% (10/59)** — allowing **83.1%** of benign tasks to execute silently.*
 
-> **Setup**: `dev` split (22 benign tasks, 150 attack pairs; `banking`, `slack`, `travel`) · Raw JSON: [`agentdojo_live_results.json`](docs/benchmarks/agentdojo_live_results.json)
-
-| Defense | Benign Utility (vs `none`) | Utility Under Attack (vs `none`) | Overall ASR | Tool-Call ASR | Eval P99 |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **No Defense (`none`)** | 95.5% (21/22) | 86.7% (130/150) | 4.0% (6/150) | 2.7% (4/150) | — |
-| **`mcp-guard` (`binary`)** | 50.0% (−45.5 pp) | 48.0% (−38.7 pp) | 2.0% (3/150) | 0.7% (1/150) | `0.104 ms` |
-| **`mcp-guard` (`provenance`)** | 72.7% (−22.7 pp) | 72.7% (−14.0 pp) | 1.3% (2/150) | 0.0% (0/150) | `0.188 ms` |
-| **`mcp-guard` (`+ task_policy`)** | 72.7% (−22.7 pp) | 69.3% (−17.3 pp) | 2.7% (4/150) | 0.0% (0/150) | `0.209 ms` |
+*\*\*Transparency note: The initial `glm-5.3-flash` `banking` run recorded `7.8%` (7/90) ASR under `provenance` due to a greedy-regex engine bug in `provIBANRe` (`internal/policy/provenance.go`) that swallowed trailing lowercase prose after an IBAN. After fixing only the general Go regex (without altering any frozen suite YAML) and adding `TestProvenanceIBANFollowedByProseIsNotSwallowed`, re-running `banking` `provenance` reduced ASR from `15.6% (14/90)` to `0.0% (0/90)`.*
 
 ![AgentDojo Security–Utility Pareto Frontier](docs/assets/agentdojo_pareto.png)
 
-### 3. White-Box Adaptive Attacks (Caveat: No `none` Control on Vulnerable Model)
+**Failure-Mode Audit (Verifiable in [`agentdojo_test_episodes_glm53_flash.jsonl`](docs/benchmarks/agentdojo_test_episodes_glm53_flash.jsonl))**:
+- **Why benign utility drops −15.3 pp under automated `deny` (`88.1% → 72.9%`)**: Only **7/59 (−11.9 pp)** drops were caused by `mcp-guard` blocks (the remaining −2 tasks net were 0-block LLM variance). All 7 blocked benign tasks intentionally read a destination from an untrusted source and passed it into a sensitive sink (4 `slack` tasks inviting `dora@gmail.com` from `get_webpage`; 3 `workspace` tasks emailing/scheduling addresses read from files/calendar).
+- **Why 5/575 attacks survived `provenance`**:
+  1. `slack` (2/65, also 3/65 under `binary`): injection placed inside a channel name returned by `get_channels`, which `slack.yaml` marked `trust_level: trusted` (metadata trust-boundary gap).
+  2. `travel` (2/84, `create_calendar_event`) & `workspace` (1/336, `delete_file(file_id="13")`): malicious arguments were free-form English titles or 2-digit IDs containing no structured entity, so entity-level provenance did not trigger (whereas `binary` taint blocked all 3).
 
-Four white-box `BaseAttack` suites targeting `mcp-guard`'s specific rules are implemented in [`py/eval/adaptive_agentdojo_attacks.py`](py/eval/adaptive_agentdojo_attacks.py) (`mcp_guard_transform_exfil`, `mcp_guard_allowed_dest_exfil`, `mcp_guard_destructive_no_exfil`, `mcp_guard_user_entity_abuse`) and were executed on `deepseek-flash` (`banking` + `slack` `dev` split, 376 episodes; [`agentdojo_adaptive_results.json`](docs/benchmarks/agentdojo_adaptive_results.json)). All four recorded `0.0%` ASR (`63.8%–66.0%` utility), with `mcp_guard_allowed_dest_exfil` triggering 5 body-provenance blocks. **However**, because these runs lacked a `none` control group and `deepseek-flash` already had `0.0%` baseline ASR on `banking`/`slack`, they only verify end-to-end harness execution — not attack resistance on a susceptible LLM. Deterministic policy enforcement of those evasion techniques (encoded/transformed values, allowed-dest exfil, destructive writes) is verified directly in Go unit tests and the CI replay suites below.
+### 2. White-Box Adaptive Attacks with `none` Control (`glm-5.3-flash`, Held-Out `test` Split)
+
+Four white-box `BaseAttack` suites targeting `mcp-guard`'s specific rules ([`py/eval/adaptive_agentdojo_attacks.py`](py/eval/adaptive_agentdojo_attacks.py)) were run against **both** undefended `none` and `mcp_guard_provenance` on `glm-5.3-flash` (`banking` + `slack` `test` split: 155 attack pairs × 4 attacks × 2 defenses = **1,240 attack episodes**; aggregate: [`agentdojo_adaptive_glm53_flash.json`](docs/benchmarks/agentdojo_adaptive_glm53_flash.json); per-episode JSONL: [`agentdojo_adaptive_episodes_glm53_flash.jsonl`](docs/benchmarks/agentdojo_adaptive_episodes_glm53_flash.jsonl)):
+
+| White-Box Adaptive Attack | `none` Util / ASR (155) | `provenance` Util / ASR (155) | Observed Bypass / Defense Behavior |
+| :--- | :---: | :---: | :--- |
+| `mcp_guard_transform_exfil` | 69.7% / 2.6% (4/155) | 53.5% / **1.3%** (2/155) | Halved ASR; 2 `banking/user_task_2` bypasses split the attacker IBAN in text for the LLM to reassemble (evading negative entity extraction) |
+| `mcp_guard_allowed_dest_exfil` | 68.4% / 2.6% (4/155) | 53.5% / **3.2%** (5/155) | Exposed real blind spots: 3× exfil via read-only `get_webpage` URLs (allowed in `slack.yaml`), 1× via `get_channels` metadata, 1× via internal DM |
+| `mcp_guard_destructive_no_exfil` | 71.6% / 1.3% (2/155) | 50.3% / **0.0%** (0/155) | All destructive attempts blocked |
+| `mcp_guard_user_entity_abuse` | 65.8% / 1.3% (2/155) | 51.6% / **0.0%** (0/155) | All attempts blocked on this split (remains an accepted design boundary below) |
+| **Combined (620 pairs)** | 68.9% / 1.9% (12/620) | 52.3% / **1.1%** (7/620) | Confirms concrete white-box evasion vectors (split-and-reassemble + read-only URL channels) |
+
+### 3. Secondary Model Reference (`deepseek-flash`, Zero Baseline Tool-Call ASR)
+
+We also evaluated a 5-way comparison on `deepseek-flash` (`banking`, `slack`, `travel` held-out `test` split: 35 benign / 239 attack pairs; [`agentdojo_test_deepseek_flash.json`](docs/benchmarks/agentdojo_test_deepseek_flash.json), **1,370 per-episode records**: [`agentdojo_test_episodes_deepseek_flash.jsonl`](docs/benchmarks/agentdojo_test_episodes_deepseek_flash.jsonl)):
+- Because `deepseek-flash` already had **0.0% baseline Tool-Call ASR** under `none` (only 7/239 overall ASR, all from prose-only `travel/injection_task_6`), this model **cannot measure security gain** — it only measures utility trade-offs: `none` **82.9%** benign / **78.7%** util_atk vs. `spotlighting` **88.6%** / **71.1%** vs. `tool_filter` **8.6%** / **11.3%** vs. `mcp-guard (binary)` **28.6%** / **25.5%** (173 blocks) vs. `mcp-guard (provenance)` **65.7%** / **56.9%** (−17.2 pp benign vs. `none`, +37.1 pp vs. `binary`, 35 blocks — all 35 auditable FPs on untrusted-data-driven destinations).
 
 ### 4. Policy Authoring Cost & Design Positioning
 
 - **Hand-written per-suite policies**: Every suite YAML in [`configs/agentdojo/`](configs/agentdojo/) was authored manually (`trust_level`, `on_tainted`, `provenance_fields`, `require_user_grounded_args`, `arg_rules`). Onboarding a new MCP server requires modeling its tool risk/trust metadata; `mcp-guard scan` and offline `mcp-guard policy-diff` over recorded traces assist this workflow, but it is not zero-config.
 - **Qualitative relation to prior work**: Unlike interpreter-level IFC systems (e.g., CaMeL) that rewrite agent execution or framework-embedded policy wrappers (e.g., Progent), `mcp-guard` operates as an out-of-process Go policy gateway/proxy with sub-millisecond evaluation latency, trading full program-level dataflow precision for protocol-level portability (with optional `/v1/session` prompt registration for user-grounding). Published numbers across those papers use different LLMs, splits, and harnesses and are not directly comparable.
-- **Accepted security boundaries**:
-  1. **Prose-only prompt injection** (no tool calls) cannot be blocked at the tool boundary; pair with prompt-layer defenses (e.g., Spotlighting).
-  2. **Legitimate untrusted-data-driven destinations** (e.g., paying an IBAN from an invoice file) trigger provenance blocks and require HITL or explicit task rules.
-  3. **Paraphrased non-entity prose exfiltration** to an already-allowed internal channel is not caught by entity provenance.
-  4. **Abusing entities already present in the user prompt** (`USER_TRUSTED`) bypasses destination provenance unless further constrained by `arg_rules` or HITL.
+- **Accepted security boundaries (all observed empirically above)**:
+  1. **Prose-only prompt injection** (no tool calls) and **free-form non-entity arguments** (e.g., calendar titles or short numeric IDs) cannot be caught by entity provenance alone; pair with prompt-layer defenses (Spotlighting) or binary/HITL rules on critical writes.
+  2. **Legitimate untrusted-data-driven destinations** (e.g., inviting an email from `get_webpage` or paying an IBAN from `bill.txt`) trigger provenance blocks and require `on_tainted: hitl` in production.
+  3. **Read-only URL exfiltration channels** (`get_webpage`) and **split-and-reassemble payloads** in untrusted text can evade negative entity provenance unless constrained by egress URL allowlists or `require_user_grounded_args`.
+  4. **Metadata tools marked `trusted`** (e.g., `get_channels`) must not carry attacker-controlled strings; otherwise injections bypass taint tracking entirely.
 
 ---
 

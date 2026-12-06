@@ -592,7 +592,23 @@ class UsageTrackingOpenAILLM(OpenAILLM):
                     patched_msgs.append(msg)
                 kwargs = {**kwargs, "messages": patched_msgs}
 
-            resp = orig_create(*args, **kwargs)
+            last_err: Exception | None = None
+            for attempt in range(6):
+                try:
+                    resp = orig_create(*args, **kwargs)
+                    break
+                except (
+                    openai.RateLimitError,
+                    openai.APITimeoutError,
+                    openai.InternalServerError,
+                ) as exc:
+                    last_err = exc
+                    if attempt == 5:
+                        raise
+                    time.sleep(min(2.0 * (2**attempt), 20.0))
+            else:
+                assert last_err is not None
+                raise last_err
             self.api_calls += 1
             if is_deepseek and getattr(resp, "choices", None):
                 rmsg = resp.choices[0].message
