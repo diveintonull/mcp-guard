@@ -28,11 +28,12 @@ const (
 
 // PolicyConfig models the declarative YAML policy configuration for mcp-guard.
 type PolicyConfig struct {
-	Version  string                 `yaml:"version"`
-	Defaults DefaultsConfig         `yaml:"defaults"`
-	Scopes   map[string]ScopePolicy `yaml:"scopes"`
-	Tools    map[string]ToolPolicy  `yaml:"tools"`
-	Secrets  SecretsConfig          `yaml:"secrets"`
+	Version       string                 `yaml:"version"`
+	Defaults      DefaultsConfig         `yaml:"defaults"`
+	Scopes        map[string]ScopePolicy `yaml:"scopes"`
+	Tools         map[string]ToolPolicy  `yaml:"tools"`
+	SequenceRules []SequenceRule         `yaml:"sequence_rules"`
+	Secrets       SecretsConfig          `yaml:"secrets"`
 }
 
 // ScopePolicy configures isolation behavior for a named transport-layer scope.
@@ -51,11 +52,13 @@ func (c *PolicyConfig) IsScopeIsolated(scopeID string) bool {
 
 // DefaultsConfig defines fallback behavior and global gateway settings.
 type DefaultsConfig struct {
-	OnUnknownTool       Action        `yaml:"on_unknown_tool"`
-	HITLTimeout         string        `yaml:"hitl_timeout"`
-	HITLTimeoutDuration time.Duration `yaml:"-"`
-	HITLWebhookURL      string        `yaml:"hitl_webhook_url"`
-	ClassifierURL       string        `yaml:"classifier_url"`
+	OnUnknownTool         Action        `yaml:"on_unknown_tool"`
+	TaintMode             string        `yaml:"taint_mode"` // binary (default) | provenance
+	MaxTaintedEgressBytes int           `yaml:"max_tainted_egress_bytes"`
+	HITLTimeout           string        `yaml:"hitl_timeout"`
+	HITLTimeoutDuration   time.Duration `yaml:"-"`
+	HITLWebhookURL        string        `yaml:"hitl_webhook_url"`
+	ClassifierURL         string        `yaml:"classifier_url"`
 }
 
 // ToolPolicy configures trust level, taint behavior, and argument validation for a tool.
@@ -64,6 +67,9 @@ type ToolPolicy struct {
 	Risk                    string              `yaml:"risk"`
 	Action                  Action              `yaml:"action"`
 	OnTainted               Action              `yaml:"on_tainted"`
+	TaintMode               string              `yaml:"taint_mode"` // binary | provenance (inherits defaults.taint_mode)
+	ProvenanceFields        []string            `yaml:"provenance_fields"`
+	RequireUserGroundedArgs []string            `yaml:"require_user_grounded_args"`
 	AllowedDomains          []string            `yaml:"allowed_domains"`
 	DeniedDomains           []string            `yaml:"denied_domains"`
 	AllowedPaths            []string            `yaml:"allowed_paths"`
@@ -79,6 +85,8 @@ type ToolPolicy struct {
 	MaxArgLength            int                 `yaml:"max_arg_length"`
 	AllowTaintedQueryParams bool                `yaml:"allow_tainted_query_params"`
 	MaxTaintedCalls         int                 `yaml:"max_tainted_calls"`
+	MaxTaintedEgressBytes   int                 `yaml:"max_tainted_egress_bytes"`
+	ShellAST                ShellASTPolicy      `yaml:"shell_ast"`
 
 	compiledDenyPatterns  []*regexp.Regexp
 	compiledAllowPatterns []*regexp.Regexp
@@ -170,6 +178,12 @@ func (c *PolicyConfig) normalizeAndValidate() error {
 	} else if !isValidAction(c.Defaults.OnUnknownTool) {
 		return fmt.Errorf("invalid defaults.on_unknown_tool: %q", c.Defaults.OnUnknownTool)
 	}
+	if c.Defaults.TaintMode != "" && c.Defaults.TaintMode != "binary" && c.Defaults.TaintMode != "provenance" {
+		return fmt.Errorf("invalid defaults.taint_mode: %q (want binary or provenance)", c.Defaults.TaintMode)
+	}
+	if c.Defaults.MaxTaintedEgressBytes < 0 {
+		return fmt.Errorf("defaults.max_tainted_egress_bytes cannot be negative")
+	}
 
 	if c.Defaults.HITLTimeout == "" {
 		c.Defaults.HITLTimeoutDuration = 60 * time.Second
@@ -194,8 +208,14 @@ func (c *PolicyConfig) normalizeAndValidate() error {
 		if tp.OnTainted != "" && !isValidAction(tp.OnTainted) {
 			return fmt.Errorf("tool %q has invalid on_tainted %q", name, tp.OnTainted)
 		}
+		if tp.TaintMode != "" && tp.TaintMode != "binary" && tp.TaintMode != "provenance" {
+			return fmt.Errorf("tool %q has invalid taint_mode %q", name, tp.TaintMode)
+		}
 		if tp.MaxArgLength < 0 {
 			return fmt.Errorf("tool %q max_arg_length cannot be negative", name)
+		}
+		if tp.MaxTaintedEgressBytes < 0 {
+			return fmt.Errorf("tool %q max_tainted_egress_bytes cannot be negative", name)
 		}
 
 		tp.compiledDenyPatterns = make([]*regexp.Regexp, 0, len(tp.DenyPatterns))
@@ -232,6 +252,43 @@ func (c *PolicyConfig) normalizeAndValidate() error {
 		}
 
 		c.Tools[name] = tp
+	}
+
+	for i, sr := range c.SequenceRules {
+		if sr.Name == "" {
+			return fmt.Errorf("sequence_rules[%d] requires non-empty name", i)
+		}
+		if len(sr.AfterTools) == 0 || len(sr.BlockTools) == 0 {
+			return fmt.Errorf("sequence_rules[%d] (%q) requires non-empty after_tools and block_tools", i, sr.Name)
+		}
+		if sr.Action == "" {
+			sr.Action = ActionDeny
+		} else if !isValidAction(sr.Action) {
+			return fmt.Errorf("sequence_rules[%d] (%q) invalid action %q", i, sr.Name, sr.Action)
+		}
+		if sr.Window != "" {
+			d, err := time.ParseDuration(sr.Window)
+			if err != nil || d <= 0 {
+				return fmt.Errorf("sequence_rules[%d] (%q) invalid window %q: %v", i, sr.Name, sr.Window, err)
+			}
+			sr.WindowDuration = d
+		}
+		if sr.AfterArgPattern != "" {
+			re, err := regexp.Compile(sr.AfterArgPattern)
+			if err != nil {
+				return fmt.Errorf("sequence_rules[%d] (%q) invalid after_arg_pattern %q: %w", i, sr.Name, sr.AfterArgPattern, err)
+			}
+			sr.compiledAfterArg = re
+		}
+		sr.afterToolSet = make(map[string]bool, len(sr.AfterTools))
+		for _, t := range sr.AfterTools {
+			sr.afterToolSet[t] = true
+		}
+		sr.blockToolSet = make(map[string]bool, len(sr.BlockTools))
+		for _, t := range sr.BlockTools {
+			sr.blockToolSet[t] = true
+		}
+		c.SequenceRules[i] = sr
 	}
 
 	for i, sp := range c.Secrets.CustomPatterns {

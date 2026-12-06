@@ -168,6 +168,8 @@ func runProxy(args []string) error {
 			Engine: &policy.Engine{
 				Config:                 polCfg,
 				Taint:                  taintTracker,
+				Provenance:             policy.NewProvenanceTracker(),
+				Sequence:               policy.NewSequenceTracker(),
 				Approver:               approver,
 				SuspiciousResponseHook: clfHook,
 			},
@@ -250,7 +252,9 @@ func runProxy(args []string) error {
 			srv = *upstreamURL
 		}
 		var onSessionExpire func(string)
-		if taintTracker != nil {
+		if policyIC != nil && policyIC.Engine != nil {
+			onSessionExpire = policyIC.Engine.ClearSession
+		} else if taintTracker != nil {
 			onSessionExpire = taintTracker.ClearSession
 		}
 		proxy, err := protocol.NewHTTPProxy(protocol.HTTPProxyConfig{

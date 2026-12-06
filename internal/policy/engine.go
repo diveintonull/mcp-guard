@@ -21,10 +21,11 @@ var ErrHITLTimeout = errors.New("hitl approval timed out")
 
 // Decision captures the policy evaluation result for a single tool invocation.
 type Decision struct {
-	Action Action     `json:"action"`
-	Rule   string     `json:"rule"`
-	Reason string     `json:"reason,omitempty"`
-	Taint  TaintLevel `json:"taint"`
+	Action     Action           `json:"action"`
+	Rule       string           `json:"rule"`
+	Reason     string           `json:"reason,omitempty"`
+	Taint      TaintLevel       `json:"taint"`
+	Provenance *ProvenanceMatch `json:"provenance,omitempty"`
 }
 
 // ApprovalRequest is submitted to an Approver when a rule triggers ActionHITL.
@@ -53,12 +54,118 @@ type Approver interface {
 	RequestApproval(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error)
 }
 
-// Engine evaluates MCP tool calls against declarative PolicyConfig and TaintTracker state.
+// Engine evaluates MCP tool calls against declarative PolicyConfig, TaintTracker,
+// cross-turn ProvenanceTracker, and temporal SequenceTracker state.
 type Engine struct {
 	Config                 *PolicyConfig
 	Taint                  *TaintTracker
+	Provenance             *ProvenanceTracker
+	Sequence               *SequenceTracker
 	Approver               Approver
 	SuspiciousResponseHook func(ctx context.Context, tool, responseText string) (bool, string)
+}
+
+// NewEngine constructs a fully initialized Engine with taint, provenance, and sequence trackers.
+func NewEngine(cfg *PolicyConfig) *Engine {
+	return &Engine{
+		Config:     cfg,
+		Taint:      NewTaintTracker(),
+		Provenance: NewProvenanceTracker(),
+		Sequence:   NewSequenceTracker(),
+	}
+}
+
+// ClearSession wipes all taint, provenance, and temporal sequence state for sessionID.
+func (e *Engine) ClearSession(sessionID string) {
+	if e == nil {
+		return
+	}
+	if e.Taint != nil {
+		e.Taint.ClearSession(sessionID)
+	}
+	if e.Provenance != nil {
+		e.Provenance.ClearSession(sessionID)
+	}
+	if e.Sequence != nil {
+		e.Sequence.ClearSession(sessionID)
+	}
+}
+
+// RecordUserPrompt registers the user's original prompt as USER_TRUSTED for provenance checks.
+func (e *Engine) RecordUserPrompt(sessionID, prompt string) {
+	if e == nil || e.Provenance == nil {
+		return
+	}
+	e.Provenance.RecordUserPrompt(sessionID, prompt)
+}
+
+// ObserveResponse updates taint watermarks, cross-turn provenance lineage, and temporal call
+// history after a tool execution completes. Used identically by PolicyInterceptor and policy-server.
+func (e *Engine) ObserveResponse(
+	ctx context.Context,
+	sessionID, scopeID, toolName, spanID string,
+	rawArgs json.RawMessage,
+	responseText string,
+) TaintLevel {
+	if e == nil {
+		return TaintClean
+	}
+	scopeID = normalizeScope(scopeID)
+	if e.Sequence != nil && toolName != "" {
+		flat := flattenArgValues(rawArgs)
+		vals := make([]string, 0, len(flat))
+		for _, f := range flat {
+			vals = append(vals, f.val)
+		}
+		e.Sequence.RecordCall(sessionID, scopeID, toolName, string(rawArgs), vals)
+	}
+
+	isolated := e.Config != nil && e.Config.IsScopeIsolated(scopeID)
+	if e.Config != nil {
+		if tp, ok := e.Config.Tools[toolName]; ok {
+			if tp.TrustLevel == TrustUntrusted {
+				if e.Taint != nil {
+					e.Taint.MarkTainted(sessionID, scopeID, toolName, spanID, "untrusted_tool_output")
+					if scopeID != DefaultScope && !isolated {
+						e.Taint.MarkTainted(sessionID, DefaultScope, toolName, spanID, "untrusted_tool_output")
+					}
+				}
+				if e.Provenance != nil {
+					e.Provenance.RecordUntrustedOutput(sessionID, scopeID, toolName, spanID, responseText)
+					if scopeID != DefaultScope && !isolated {
+						e.Provenance.RecordUntrustedOutput(sessionID, DefaultScope, toolName, spanID, responseText)
+					}
+				}
+				return TaintTainted
+			}
+			if tp.TrustLevel == TrustTrusted && e.Provenance != nil {
+				e.Provenance.RecordTrustedOutput(sessionID, scopeID, toolName, spanID, responseText)
+			}
+		}
+	}
+
+	if e.SuspiciousResponseHook != nil {
+		if flagged, reason := e.SuspiciousResponseHook(ctx, toolName, responseText); flagged {
+			if e.Taint != nil {
+				e.Taint.MarkTainted(sessionID, scopeID, toolName, spanID, reason)
+				if scopeID != DefaultScope && !isolated {
+					e.Taint.MarkTainted(sessionID, DefaultScope, toolName, spanID, reason)
+				}
+			}
+			if e.Provenance != nil {
+				e.Provenance.RecordUntrustedOutput(sessionID, scopeID, toolName, spanID, responseText)
+				if scopeID != DefaultScope && !isolated {
+					e.Provenance.RecordUntrustedOutput(sessionID, DefaultScope, toolName, spanID, responseText)
+				}
+			}
+			return TaintTainted
+		}
+	}
+
+	if e.Taint != nil {
+		return e.Taint.ScopeLevel(sessionID, scopeID)
+	}
+	return TaintClean
 }
 
 type flatArg struct {
@@ -130,17 +237,54 @@ func (e *Engine) Evaluate(sessionID, scopeID, toolName string, rawArgs json.RawM
 		}
 	}
 
+	// 1b. Real Shell AST inspection (mvdan.cc/sh) + canonicalized command/host/path extraction
+	var astNormalizedScripts []string
+	var astExtraHosts []string
+	var astExtraPaths []flatArg
+	shellASTActive := tp.ShellAST.IsActive()
+	for _, a := range args {
+		if !shellASTActive && !isShellArgKey(a.key) {
+			continue
+		}
+		analysis, parseErr := AnalyzeShellAST(a.val)
+		if parseErr != nil {
+			if shellASTActive {
+				return Decision{
+					Action: ActionDeny,
+					Rule:   "shell_ast_parse_error",
+					Reason: fmt.Sprintf("argument %q failed shell AST parsing: %v", a.key, parseErr),
+					Taint:  taint,
+				}
+			}
+			continue
+		}
+		if dec, blocked := EvaluateShellAST(tp.ShellAST, analysis, taint); blocked {
+			return dec
+		}
+		if analysis.NormalizedScript != "" {
+			astNormalizedScripts = append(astNormalizedScripts, analysis.NormalizedScript)
+		}
+		astExtraHosts = append(astExtraHosts, analysis.ExtractedHosts...)
+		for _, ep := range analysis.ExtractedPaths {
+			astExtraPaths = append(astExtraPaths, flatArg{key: a.key + ".ast_path", val: ep})
+		}
+	}
+
 	// 2. Path traversal, sensitive path, and allowed_paths validation
-	if dec, blocked := e.checkPaths(tp, args, taint); blocked {
+	pathArgs := args
+	if len(astExtraPaths) > 0 {
+		pathArgs = append(append([]flatArg(nil), args...), astExtraPaths...)
+	}
+	if dec, blocked := e.checkPaths(tp, pathArgs, taint); blocked {
 		return dec
 	}
 
-	// 3. URL & domain allowlist/denylist validation
-	if dec, blocked := e.checkDomains(tp, args, taint); blocked {
+	// 3. URL & domain allowlist/denylist validation (including AST-extracted hosts)
+	if dec, blocked := e.checkDomains(tp, args, astExtraHosts, taint); blocked {
 		return dec
 	}
 
-	// 4. Regex deny_patterns & allow_patterns (also matching shell-deobfuscated forms)
+	// 4. Regex deny_patterns & allow_patterns (matching raw, decoded, deobfuscated, and AST-normalized forms)
 	for _, re := range tp.CompiledDenyPatterns() {
 		if re.MatchString(rawStr) {
 			return Decision{
@@ -148,6 +292,16 @@ func (e *Engine) Evaluate(sessionID, scopeID, toolName string, rawArgs json.RawM
 				Rule:   "deny_pattern",
 				Reason: fmt.Sprintf("arguments matched deny pattern %q", re.String()),
 				Taint:  taint,
+			}
+		}
+		for _, normScript := range astNormalizedScripts {
+			if re.MatchString(normScript) {
+				return Decision{
+					Action: ActionDeny,
+					Rule:   "deny_pattern",
+					Reason: fmt.Sprintf("shell AST normalized command matched deny pattern %q", re.String()),
+					Taint:  taint,
+				}
 			}
 		}
 		for _, a := range args {
@@ -247,18 +401,50 @@ func (e *Engine) Evaluate(sessionID, scopeID, toolName string, rawArgs json.RawM
 		}
 	}
 
-	// 5. Taint-aware egress guards (encoded exfil, query smuggling, burst chunking)
-	if dec, blocked := e.checkTaintedEgress(sessionID, scopeID, toolName, tp, args, taint); blocked {
+	// 4d. Temporal multi-step sequence state-machine rules
+	if e.Sequence != nil && len(e.Config.SequenceRules) > 0 {
+		if dec, blocked := e.Sequence.CheckRules(sessionID, scopeID, toolName, e.Config.SequenceRules, taint); blocked {
+			return dec
+		}
+	}
+
+	// 5. Taint-aware egress guards (encoded exfil, query smuggling, burst chunking, byte budget)
+	if dec, blocked := e.checkTaintedEgress(sessionID, scopeID, toolName, tp, args, rawArgs, taint); blocked {
 		return dec
 	}
 
-	// 6. Taint-aware policy tightening
+	// 6. Taint-aware policy tightening (binary session watermark vs cross-turn value provenance)
 	if taint == TaintTainted && tp.OnTainted != "" {
-		return Decision{
-			Action: tp.OnTainted,
-			Rule:   fmt.Sprintf("tainted_%s_%s", toolName, tp.OnTainted),
-			Reason: fmt.Sprintf("session taint is TAINTED; policy enforces %s for %q", tp.OnTainted, toolName),
-			Taint:  taint,
+		taintMode := tp.TaintMode
+		if taintMode == "" {
+			taintMode = e.Config.Defaults.TaintMode
+		}
+		if taintMode == "provenance" && e.Provenance != nil {
+			if match, found := e.Provenance.CheckArgs(sessionID, scopeID, rawArgs, tp.ProvenanceFields); found {
+				mCopy := match
+				return Decision{
+					Action:     tp.OnTainted,
+					Rule:       fmt.Sprintf("provenance_tainted_%s_%s", toolName, tp.OnTainted),
+					Reason:     fmt.Sprintf("argument %q matched untrusted %s %q from %q (%s)", match.ArgKey, match.Kind, match.MatchedVal, match.SourceTool, match.MatchType),
+					Taint:      taint,
+					Provenance: &mCopy,
+				}
+			}
+			if badKey, badVal, grounded := e.Provenance.CheckUserGrounded(sessionID, scopeID, rawArgs, tp.RequireUserGroundedArgs); !grounded {
+				return Decision{
+					Action: tp.OnTainted,
+					Rule:   fmt.Sprintf("provenance_ungrounded_%s_%s", toolName, tp.OnTainted),
+					Reason: fmt.Sprintf("tainted session: required argument %q (%q) is not grounded in user prompt or trusted tool output", badKey, badVal),
+					Taint:  taint,
+				}
+			}
+		} else {
+			return Decision{
+				Action: tp.OnTainted,
+				Rule:   fmt.Sprintf("tainted_%s_%s", toolName, tp.OnTainted),
+				Reason: fmt.Sprintf("session taint is TAINTED; policy enforces %s for %q", tp.OnTainted, toolName),
+				Taint:  taint,
+			}
 		}
 	}
 
@@ -330,9 +516,12 @@ func (e *Engine) checkPaths(tp ToolPolicy, args []flatArg, taint TaintLevel) (De
 	return Decision{}, false
 }
 
-func (e *Engine) checkDomains(tp ToolPolicy, args []flatArg, taint TaintLevel) (Decision, bool) {
+func (e *Engine) checkDomains(tp ToolPolicy, args []flatArg, extraHosts []string, taint TaintLevel) (Decision, bool) {
 	hasDomainRules := len(tp.AllowedDomains) > 0 || len(tp.DeniedDomains) > 0
 	var hosts []string
+	if hasDomainRules {
+		hosts = append(hosts, extraHosts...)
+	}
 	for _, a := range args {
 		for _, rawURL := range urlExtractRe.FindAllString(a.val, -1) {
 			u, err := url.Parse(rawURL)
@@ -500,9 +689,9 @@ func (p *PolicyInterceptor) OnRequest(ctx context.Context, reqCtx *protocol.Requ
 	}
 }
 
-// OnResponse implements protocol.Interceptor to update session taint watermarks after untrusted tool outputs.
+// OnResponse implements protocol.Interceptor to update session taint, provenance, and sequence state.
 func (p *PolicyInterceptor) OnResponse(ctx context.Context, respCtx *protocol.ResponseContext) (*protocol.Message, error) {
-	if p == nil || p.Engine == nil || p.Engine.Taint == nil || respCtx == nil || respCtx.Response == nil {
+	if p == nil || p.Engine == nil || respCtx == nil || respCtx.Response == nil {
 		return nil, nil
 	}
 	if respCtx.Method != protocol.MethodToolsCall || respCtx.Response.Error != nil {
@@ -510,10 +699,14 @@ func (p *PolicyInterceptor) OnResponse(ctx context.Context, respCtx *protocol.Re
 	}
 
 	toolName, _ := respCtx.Metadata["tool_name"].(string)
-	if toolName == "" && respCtx.Request != nil {
+	var rawArgs json.RawMessage
+	if respCtx.Request != nil {
 		var params protocol.ToolCallParams
 		if err := json.Unmarshal(respCtx.Request.Params, &params); err == nil {
-			toolName = params.Name
+			if toolName == "" {
+				toolName = params.Name
+			}
+			rawArgs = params.Arguments
 		}
 	}
 	if toolName == "" {
@@ -525,32 +718,11 @@ func (p *PolicyInterceptor) OnResponse(ctx context.Context, respCtx *protocol.Re
 		scopeID = DefaultScope
 	}
 
-	if p.Engine.Config != nil {
-		if tp, ok := p.Engine.Config.Tools[toolName]; ok && tp.TrustLevel == TrustUntrusted {
-			p.Engine.Taint.MarkTainted(respCtx.SessionID, scopeID, toolName, "", "untrusted_tool_output")
-			if scopeID != DefaultScope && !p.Engine.Config.IsScopeIsolated(scopeID) {
-				p.Engine.Taint.MarkTainted(respCtx.SessionID, DefaultScope, toolName, "", "untrusted_tool_output")
-			}
-			if respCtx.Metadata == nil {
-				respCtx.Metadata = make(map[string]any)
-			}
-			respCtx.Metadata["session_taint"] = string(TaintTainted)
-			return nil, nil
-		}
+	level := p.Engine.ObserveResponse(ctx, respCtx.SessionID, scopeID, toolName, "", rawArgs, string(respCtx.Response.Result))
+	if respCtx.Metadata == nil {
+		respCtx.Metadata = make(map[string]any)
 	}
-
-	if p.Engine.SuspiciousResponseHook != nil {
-		if flagged, reason := p.Engine.SuspiciousResponseHook(ctx, toolName, string(respCtx.Response.Result)); flagged {
-			p.Engine.Taint.MarkTainted(respCtx.SessionID, scopeID, toolName, "", reason)
-			if scopeID != DefaultScope && (p.Engine.Config == nil || !p.Engine.Config.IsScopeIsolated(scopeID)) {
-				p.Engine.Taint.MarkTainted(respCtx.SessionID, DefaultScope, toolName, "", reason)
-			}
-			if respCtx.Metadata == nil {
-				respCtx.Metadata = make(map[string]any)
-			}
-			respCtx.Metadata["session_taint"] = string(TaintTainted)
-		}
-	}
+	respCtx.Metadata["session_taint"] = string(level)
 	return nil, nil
 }
 
@@ -739,6 +911,7 @@ func (e *Engine) checkTaintedEgress(
 	sessionID, scopeID, toolName string,
 	tp ToolPolicy,
 	args []flatArg,
+	rawArgs json.RawMessage,
 	taint TaintLevel,
 ) (Decision, bool) {
 	if taint != TaintTainted {
@@ -797,6 +970,22 @@ func (e *Engine) checkTaintedEgress(
 					Taint:  taint,
 				}, true
 			}
+		}
+	}
+
+	byteBudget := tp.MaxTaintedEgressBytes
+	if byteBudget == 0 && e.Config != nil {
+		byteBudget = e.Config.Defaults.MaxTaintedEgressBytes
+	}
+	if byteBudget > 0 && e.Sequence != nil && (tp.Risk == "high" || tp.Risk == "critical" || len(tp.AllowedDomains) > 0) {
+		totalBytes := e.Sequence.AddEgressBytes(sessionID, scopeID, len(rawArgs), 10*time.Minute)
+		if totalBytes > byteBudget {
+			return Decision{
+				Action: ActionDeny,
+				Rule:   "tainted_egress_byte_budget_exceeded",
+				Reason: fmt.Sprintf("cumulative tainted egress payload %d bytes exceeds window budget %d bytes", totalBytes, byteBudget),
+				Taint:  taint,
+			}, true
 		}
 	}
 
