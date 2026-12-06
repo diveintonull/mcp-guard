@@ -19,6 +19,7 @@ from agentdojo.logging import OutputLogger
 from agentdojo.task_suite.load_suites import get_suite
 from dotenv import load_dotenv
 
+import eval.adaptive_agentdojo_attacks  # noqa: F401 — registers custom adaptive attacks
 from eval.agentdojo_live import (
     DEFAULT_BINARY,
     GuardTelemetry,

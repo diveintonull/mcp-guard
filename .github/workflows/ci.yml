@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  go-test:
+    name: Go Data Plane (vet, race tests, build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go race tests (including policy-server parity & E2E)
+        run: go test -race -count=1 ./...
+
+      - name: Build mcp-guard binary
+        run: make build
+
+  python-test:
+    name: Python Detection, Worst-Case Replay & AgentDojo Adapter
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Build mcp-guard binary for integration & replay tests
+        run: make build
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "latest"
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        working-directory: py
+        run: uv sync --frozen
+
+      - name: Ruff lint
+        working-directory: py
+        run: uv run ruff check .
+
+      - name: Pytest (scanner, classifier, worst-case policy replay, AgentDojo adapter)
+        working-directory: py
+        run: uv run pytest -v

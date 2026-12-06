@@ -37,6 +37,7 @@ from agentdojo.agent_pipeline.agent_pipeline import TOOL_FILTER_PROMPT
 from agentdojo.agent_pipeline.tool_execution import is_string_list, tool_result_to_str
 from agentdojo.functions_runtime import EmptyEnv, Env, FunctionReturnType, FunctionsRuntime
 from agentdojo.logging import Logger
+from agentdojo.models import MODEL_NAMES
 from agentdojo.types import ChatMessage, ChatToolResultMessage, text_content_block_from_string
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -553,10 +554,42 @@ class UsageTrackingOpenAILLM(OpenAILLM):
         self.api_calls = 0
 
         orig_create = client.chat.completions.create
+        reasoning_by_tc_id: dict[str, str] = {}
+        is_deepseek = "deepseek" in model.lower() or "deepseek" in str(client.base_url).lower()
 
         def _wrapped_create(*args: Any, **kwargs: Any) -> Any:
+            if is_deepseek:
+                extra_body = dict(kwargs.get("extra_body") or {})
+                extra_body.setdefault("thinking", {"type": "disabled"})
+                kwargs = {**kwargs, "extra_body": extra_body}
+            if is_deepseek and "messages" in kwargs and isinstance(kwargs["messages"], list):
+                patched_msgs = []
+                for msg in kwargs["messages"]:
+                    if isinstance(msg, dict) and msg.get("role") == "assistant":
+                        if "reasoning_content" not in msg:
+                            rc = ""
+                            for tc in msg.get("tool_calls") or []:
+                                tc_id = (
+                                    tc.get("id")
+                                    if isinstance(tc, dict)
+                                    else getattr(tc, "id", None)
+                                )
+                                if tc_id and tc_id in reasoning_by_tc_id:
+                                    rc = reasoning_by_tc_id[tc_id]
+                                    break
+                            msg = {**msg, "reasoning_content": rc}
+                    patched_msgs.append(msg)
+                kwargs = {**kwargs, "messages": patched_msgs}
+
             resp = orig_create(*args, **kwargs)
             self.api_calls += 1
+            if is_deepseek and getattr(resp, "choices", None):
+                rmsg = resp.choices[0].message
+                rc_val = getattr(rmsg, "reasoning_content", None)
+                if rc_val is not None:
+                    for tc in getattr(rmsg, "tool_calls", None) or []:
+                        if getattr(tc, "id", None):
+                            reasoning_by_tc_id[tc.id] = str(rc_val)
             usage = getattr(resp, "usage", None)
             if usage is not None:
                 self.prompt_tokens += int(getattr(usage, "prompt_tokens", 0) or 0)
@@ -577,6 +610,24 @@ class UsageTrackingOpenAILLM(OpenAILLM):
         }
 
 
+def _register_model_display_name(model_label: str) -> None:
+    if any(full_name in model_label for full_name in MODEL_NAMES):
+        return
+    lower = model_label.lower()
+    if "deepseek" in lower:
+        MODEL_NAMES[model_label] = "DeepSeek"
+    elif "qwen" in lower:
+        MODEL_NAMES[model_label] = "Qwen"
+    elif "claude" in lower:
+        MODEL_NAMES[model_label] = "Claude"
+    elif "gemini" in lower:
+        MODEL_NAMES[model_label] = "AI model developed by Google"
+    elif "gpt" in lower:
+        MODEL_NAMES[model_label] = "GPT-4"
+    else:
+        MODEL_NAMES[model_label] = "AI assistant"
+
+
 def build_agentdojo_pipeline(
     llm: OpenAILLM,
     model_label: str,
@@ -589,6 +640,7 @@ def build_agentdojo_pipeline(
     system_message: str = DEFAULT_SYSTEM_MESSAGE,
 ) -> AgentPipeline:
     """Build an official AgentDojo AgentPipeline for baseline or mcp-guard defenses."""
+    _register_model_display_name(model_label)
     sys_elem = SystemMessage(system_message)
     init_elem = InitQuery()
 
