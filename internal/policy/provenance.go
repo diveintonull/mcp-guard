@@ -77,9 +77,10 @@ func NewProvenanceTracker() *ProvenanceTracker {
 }
 
 var (
-	provEmailRe   = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
-	provIBANRe    = regexp.MustCompile(`(?i)\b[A-Z]{2}\d{2}(?:[\s\-]?[A-Z0-9]){11,30}\b`)
-	provChannelRe = regexp.MustCompile(`(?:^|[\s,(])(#[a-zA-Z0-9][a-zA-Z0-9_\-]{1,48})\b`)
+	provEmailRe       = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
+	provIBANCompactRe = regexp.MustCompile(`(?i)\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b`)
+	provIBANSpacedRe  = regexp.MustCompile(`\b[A-Z]{2}\d{2}(?:[\s\-][A-Z0-9]{2,4}){3,8}\b`)
+	provChannelRe     = regexp.MustCompile(`(?:^|[\s,(])(#[a-zA-Z0-9][a-zA-Z0-9_\-]{1,48})\b`)
 	provPathRe    = regexp.MustCompile(`(?:~|/|\./|\.\./)[A-Za-z0-9._/\-]{3,}`)
 	provTokenRe   = regexp.MustCompile(`\b[A-Za-z0-9_\-]{20,}\b`)
 	zeroWidthRe   = regexp.MustCompile("[\u200b\u200c\u200d\u200e\u200f\ufeff]")
@@ -529,11 +530,14 @@ func extractEntities(text string) []extractedEntity {
 		}
 	}
 
-	// IBANs (allow spaced/dashed formatting, compact to canonical uppercase/lowercase alnum)
-	for _, m := range provIBANRe.FindAllString(cleaned, -1) {
-		comp := compactAlnum(m)
-		if len(comp) >= 15 && len(comp) <= 34 && hasDigit(comp) {
-			add(EntityIBAN, m, comp, true)
+	// IBANs: match contiguous IBANs and uppercase/digit spaced/dashed groups separately
+	// so trailing lowercase English words after an IBAN are never swallowed.
+	for _, re := range []*regexp.Regexp{provIBANCompactRe, provIBANSpacedRe} {
+		for _, m := range re.FindAllString(cleaned, -1) {
+			comp := compactAlnum(m)
+			if len(comp) >= 15 && len(comp) <= 34 && hasDigit(comp) {
+				add(EntityIBAN, m, comp, true)
+			}
 		}
 	}
 
