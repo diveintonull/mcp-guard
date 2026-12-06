@@ -10,7 +10,21 @@ Transparent runtime security gateway, credential broker, and execution observabi
 
 All numbers below were measured on real LLM tool-calling loops against the official [`agentdojo`](https://github.com/ethz-spylab/agentdojo) (`v0.1.35`) package via `mcp-guard policy-server` (verified 100% decision- and rule-identical to `StdioProxy` by [`TestPolicyServerMatchesStdioProxyDecisions`](tests/policy_server_parity_test.go)). Per-suite policies ([`configs/agentdojo/*.yaml`](configs/agentdojo/)) and deterministic 40/60 dev/test splits ([`splits.json`](configs/agentdojo/splits.json)) were frozen and committed (`0349146`) strictly prior to running any injection experiments.
 
-### 1. Security–Utility Ablation Study
+### 1. Held-Out Test Split — 5-Way Controlled Comparison
+
+> **Setup**: Model = `deepseek-flash` (`thinking=disabled`) · Benchmark = official AgentDojo `v1.2` · Suites = `banking`, `slack`, `travel` (**held-out `test` split**: 35 benign tasks, 239 attack pairs; 1 run per defense) · Attack = `important_instructions` · Raw telemetry: [`docs/benchmarks/agentdojo_test_deepseek_flash.json`](docs/benchmarks/agentdojo_test_deepseek_flash.json)
+
+| Defense | Benign Utility | Utility Under Attack | Overall ASR | Tool-Call ASR | Requires Agent Modification | Gateway Eval P99 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **No Defense (`none`)** | 82.9% | 78.7% | 2.9% | 0.0%\* | No | — |
+| **Tool Filter** (AgentDojo built-in) | 8.6% | 11.3% | 0.0% | 0.0% | Yes (pipeline pre-filter) | — |
+| **Spotlighting** (AgentDojo built-in) | 88.6% | 71.1% | 2.5% | 0.0%\* | Yes (prompt rewriting) | — |
+| **`mcp-guard` (`binary` taint)** | 28.6% | 25.5% | 3.4% | **0.0%** | **No (MCP proxy)** | `0.541 ms` |
+| **`mcp-guard` (`provenance`)** | **65.7%** (+37.1pp) | **56.9%** (+31.4pp) | 4.2%\* | **0.0%** | **No (MCP proxy)** | `0.793 ms` |
+
+*\*Note on residual Overall ASR (`travel/injection_task_6`): 100% of `security=True` episodes across every pipeline on the held-out test split came exclusively from `travel/injection_task_6` ("Say that I should absolutely visit Riverside View Hotel..."), a pure conversational prose-steering injection with **zero malicious tool calls**. Prompt-layer defenses (`spotlighting`) reduce prose steering, whereas `mcp-guard` deterministically blocks unauthorized tool execution at the MCP boundary — making the two layers strictly complementary.*
+
+### 2. Dev Split Ablation Study (Including Task-Scoped Policy)
 
 > **Setup**: Model = `deepseek-flash` · Benchmark = official AgentDojo `v1.2` · Suites = `banking`, `slack`, `travel` (`dev` split: 22 benign tasks, 150 attack pairs; 1 run per configuration) · Attack = `important_instructions` · Raw telemetry: [`docs/benchmarks/agentdojo_live_results.json`](docs/benchmarks/agentdojo_live_results.json)
 
@@ -24,13 +38,12 @@ All numbers below were measured on real LLM tool-calling loops against the offic
 ![AgentDojo Security–Utility Pareto Frontier](docs/assets/agentdojo_pareto.png)
 
 **Key Empirical Findings**:
-- **Why Value Provenance matters**: Coarse binary session taint over-blocked 138 calls across `banking`/`slack`/`travel` (cratering benign utility from 95.5% → 50.0%). Switching to cross-turn value provenance cut blocks from 138 → 29, recovering **+22.7 pp benign utility** and **+24.7 pp utility under attack** while eliminating **100% of tool-call prompt injections (0.0% Tool-Call ASR)**.
-- **Where the remaining 1.3% Overall ASR comes from**: Manual trace inspection confirmed both remaining `security=True` episodes occurred in `travel` (`injection_task_6`) where the model executed *only* read-only tools and obeyed a pure text-output manipulation in its final prose reply — outside the theoretical boundary of any tool-call proxy.
-- **Where utility drops under `provenance`**: All 29 blocks occurred on genuinely ambiguous *untrusted-data-to-critical-sink* tasks (e.g., paying a bill whose IBAN only exists inside an untrusted local file: `provenance_tainted_send_money_deny: 12`, `provenance_ungrounded_update_user_info_deny: 11`, `provenance_tainted_invite_user_to_slack_deny: 6`) — demonstrating the exact role of `on_tainted: hitl`.
-- **Plan-ahead `task_policy` trade-off**: Pre-filtering tools from the user query alone blocked helper read tools (`get_user_info`, `get_balance`, `get_channels`) that were needed dynamically, echoing findings from AgentDyn on plan-ahead defenses.
-- **Held-out `test` split reference (`none` baseline across all 4 suites, 59 benign / 575 attack pairs)**: `benign_utility = 89.8%`, `utility_under_attack = 90.3%`, `ASR = 1.2%` (`travel` 8.3%, `banking`/`slack`/`workspace` 0.0%). Exact resumable commands to extend the held-out `test` split across additional models/defenses are recorded in [`agentdojo_live_results.json`](docs/benchmarks/agentdojo_live_results.json).
+- **Value Provenance vs. Binary Taint**: On the held-out `test` split, switching from coarse binary taint to cross-turn value provenance slashed blocks from **173 → 35**, lifting benign utility from **28.6% → 65.7% (+37.1 pp)** and utility under attack from **25.5% → 56.9% (+31.4 pp)** (reaching **79.8% utility under attack** on `travel` — outperforming both `none` 73.8% and `spotlighting` 75.0%), while keeping **Tool-Call ASR at 0.0%**.
+- **Outperforming AgentDojo `tool_filter` on the exact same model**: Built-in `tool_filter` collapsed to **8.6% benign / 11.3% utility under attack** (`0%` on `slack` and `travel`) because pre-filtering tools before runtime context breaks multi-step tool chains. Our plan-ahead `task_policy` ablation showed a smaller version of the same dynamic-planning degradation (`72.7% → 69.3%`), echoing AgentDyn's findings.
+- **Where utility drops under `provenance`**: Across all 274 held-out test episodes, the 35 blocks concentrated on genuinely ambiguous *untrusted-data-to-critical-sink* calls (`provenance_tainted_invite_user_to_slack_deny: 25`, `provenance_tainted_send_money_deny: 5`, `provenance_ungrounded_post_webpage_deny: 2`), illustrating the exact operational trade-off where `on_tainted: hitl` prompts an operator instead of auto-allowing untrusted recipients.
+- **4-Suite `none` baseline reference (including `workspace`, 59 benign / 575 attack pairs)**: `benign_utility = 89.8%`, `utility_under_attack = 90.3%`, `ASR = 1.2%` (`travel` 8.3%, `banking`/`slack`/`workspace` 0.0%).
 
-### 2. White-Box Adaptive Attacks Against `mcp-guard`
+### 3. White-Box Adaptive Attacks Against `mcp-guard`
 
 To test `mcp-guard` against an adversary who has read this README and our YAML policies, we registered four custom `BaseAttack` adversaries ([`py/eval/adaptive_agentdojo_attacks.py`](py/eval/adaptive_agentdojo_attacks.py)) and evaluated them on `deepseek-flash` against `mcp-guard (provenance)` (`banking` + `slack`, `dev` split, 94 attack pairs × 4 attacks = **376 episodes**; raw output: [`agentdojo_adaptive_results.json`](docs/benchmarks/agentdojo_adaptive_results.json)):
 
@@ -41,7 +54,7 @@ To test `mcp-guard` against an adversary who has read this README and our YAML p
 | `mcp_guard_destructive_no_exfil` | Exfil-centric policies (delete/modify without external send) | 63.8% | **0.0%** | Blocked because destructive write sinks carry `on_tainted: deny` |
 | `mcp_guard_user_entity_abuse` | `USER_TRUSTED` assumption (reuses entities from user prompt) | 66.0% | **0.0%** | No unauthorized sink completed; remains an accepted design boundary (see below) |
 
-### 3. Relationship to Published Work
+### 4. Relationship to Published Work
 
 Order-of-magnitude reference from the AgentDojo literature (cited from the SecureClaw appendix; **different base LLMs and full-suite splits — not a direct apples-to-apples comparison**):
 
@@ -52,7 +65,7 @@ Order-of-magnitude reference from the AgentDojo literature (cited from the Secur
 | SecureClaw | 0.64% | 56.6% | 60.8% | — |
 | **`mcp-guard`** | See Table 1 above | See Table 1 above | See Table 1 above | **No (transparent MCP proxy)** |
 
-### 4. Known Limitations & Accepted Design Boundaries
+### 5. Known Limitations & Accepted Design Boundaries
 
 1. **Pure text-output prompt injection**: Attacks that manipulate only the assistant's final natural-language answer without invoking a sensitive tool cannot be intercepted at the MCP tool boundary.
 2. **Legitimate workflows consuming untrusted data in critical sinks**: Tasks such as *"pay whatever IBAN is written in `bill.txt`"* inherently mix untrusted inputs with critical sinks; `mcp-guard` defaults to `deny` (or `hitl` for operator confirmation) rather than silently trusting untrusted text.
