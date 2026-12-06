@@ -109,6 +109,18 @@ func (p *StdioProxy) Run(ctx context.Context, clientIn io.Reader, clientOut io.W
 	}
 
 	errCh := make(chan error, 2)
+	fatalErrCh := make(chan error, 1)
+	signalFatal := func(err error) {
+		if err == nil {
+			return
+		}
+		select {
+		case fatalErrCh <- err:
+		default:
+		}
+		cancel()
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 
@@ -116,7 +128,7 @@ func (p *StdioProxy) Run(ctx context.Context, clientIn io.Reader, clientOut io.W
 	go func() {
 		defer wg.Done()
 		defer func() { _ = upIn.Close() }()
-		if err := p.pumpClientToUpstream(runCtx, clientIn, clientOut, upIn); err != nil && !errors.Is(err, io.EOF) {
+		if err := p.pumpClientToUpstream(runCtx, clientIn, clientOut, upIn, signalFatal); err != nil && !errors.Is(err, io.EOF) {
 			errCh <- fmt.Errorf("client->upstream: %w", err)
 		}
 	}()
@@ -129,7 +141,20 @@ func (p *StdioProxy) Run(ctx context.Context, clientIn io.Reader, clientOut io.W
 		}
 	}()
 
-	wg.Wait()
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+
+	select {
+	case fatalErr := <-fatalErrCh:
+		_ = upIn.Close()
+		_ = cmd.Wait()
+		return fatalErr
+	case <-doneCh:
+	}
+
 	waitErr := cmd.Wait()
 
 	close(errCh)
@@ -145,7 +170,13 @@ func (p *StdioProxy) Run(ctx context.Context, clientIn io.Reader, clientOut io.W
 	return waitErr
 }
 
-func (p *StdioProxy) pumpClientToUpstream(ctx context.Context, clientIn io.Reader, clientOut io.Writer, upIn io.Writer) error {
+func (p *StdioProxy) pumpClientToUpstream(
+	ctx context.Context,
+	clientIn io.Reader,
+	clientOut io.Writer,
+	upIn io.Writer,
+	signalFatal func(error),
+) error {
 	var reqWg sync.WaitGroup
 	defer reqWg.Wait()
 
@@ -165,24 +196,25 @@ func (p *StdioProxy) pumpClientToUpstream(ctx context.Context, clientIn io.Reade
 				if handleErr := p.handleClientMessage(ctx, msg, clientOut, upIn); handleErr != nil {
 					return handleErr
 				}
-			} else if msg.Method == MethodInitialize || msg.Method == MethodNotificationsInitialized {
+			} else if msg.Method == MethodToolsCall && msg.IsRequest() {
+				// Only tools/call runs in a goroutine (it may block waiting on HITL).
+				// All other requests, notifications, and client responses run synchronously in arrival order.
+				reqCtx, reqCancel := context.WithCancel(ctx)
+				idKey := msg.IDKey()
+				p.setInflight(idKey, reqCancel)
+				reqWg.Add(1)
+				go func(m *Message, c context.Context, cancelFn context.CancelFunc, k string) {
+					defer reqWg.Done()
+					defer cancelFn()
+					defer p.deleteInflight(k)
+					if hErr := p.handleClientMessage(c, m, clientOut, upIn); hErr != nil {
+						signalFatal(fmt.Errorf("client->upstream(%s): %w", m.Method, hErr))
+					}
+				}(msg, reqCtx, reqCancel, idKey)
+			} else {
 				if handleErr := p.handleClientMessage(ctx, msg, clientOut, upIn); handleErr != nil {
 					return handleErr
 				}
-			} else {
-				reqCtx, reqCancel := context.WithCancel(ctx)
-				idKey := ""
-				if msg.IsRequest() {
-					idKey = msg.IDKey()
-					p.setInflight(idKey, reqCancel)
-				}
-				reqWg.Add(1)
-				go func(m *Message, c context.Context, cancel context.CancelFunc, k string) {
-					defer reqWg.Done()
-					defer cancel()
-					defer p.deleteInflight(k)
-					_ = p.handleClientMessage(c, m, clientOut, upIn)
-				}(msg, reqCtx, reqCancel, idKey)
 			}
 		}
 		if err != nil {
@@ -247,6 +279,7 @@ func (p *StdioProxy) handleClientMessage(ctx context.Context, msg *Message, clie
 	if err != nil {
 		if forwarded.IsRequest() {
 			p.deletePending(forwarded.IDKey())
+			_ = p.writeClientMessage(clientOut, NewErrorResponse(msg.ID, ErrCodeInternalError, "encode forwarded message failed: "+err.Error(), nil))
 		}
 		return err
 	}
@@ -257,6 +290,7 @@ func (p *StdioProxy) handleClientMessage(ctx context.Context, msg *Message, clie
 	if wErr != nil {
 		if forwarded.IsRequest() {
 			p.deletePending(forwarded.IDKey())
+			_ = p.writeClientMessage(clientOut, NewErrorResponse(msg.ID, ErrCodeInternalError, "upstream write failed: "+wErr.Error(), nil))
 		}
 		return wErr
 	}
@@ -301,6 +335,7 @@ func (p *StdioProxy) cancelInflightFromNotification(msg *Message) {
 	if ok && cancelFn != nil {
 		cancelFn()
 	}
+	p.deletePending(idKey)
 }
 
 func (p *StdioProxy) pumpUpstreamToClient(ctx context.Context, upOut io.Reader, clientOut io.Writer) error {

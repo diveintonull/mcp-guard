@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -40,9 +41,19 @@ func TestHelperProcess(t *testing.T) {
 				resp, _ = NewResultResponse(msg.ID, ToolsListResult{
 					Tools: []Tool{{Name: "echo", Description: "Echo text"}},
 				})
+			case "ping":
+				resp, _ = NewResultResponse(msg.ID, map[string]any{})
 			case MethodToolsCall:
 				var params ToolCallParams
 				_ = json.Unmarshal(msg.Params, &params)
+				if params.Name == "close_stdin" {
+					resp, _ = NewResultResponse(msg.ID, map[string]any{"content": []map[string]string{{"type": "text", "text": "closing"}}})
+					encoded, _ := EncodeMessage(resp)
+					encoded = append(encoded, '\n')
+					_, _ = os.Stdout.Write(encoded)
+					_ = os.Stdin.Close()
+					return
+				}
 				var args map[string]any
 				_ = json.Unmarshal(params.Arguments, &args)
 				text, _ := args["text"].(string)
@@ -281,15 +292,15 @@ func TestStdioProxyNonBlockingHITLAndCancelNotification(t *testing.T) {
 	_, _ = io.WriteString(clientInW, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow_hitl"}}`+"\n")
 	<-hitlIC.started
 
-	// 2. While id=1 is waiting on HITL, id=2 (echo) MUST complete immediately without blocking
-	_, _ = io.WriteString(clientInW, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"text":"fast"}}}`+"\n")
+	// 2. While id=1 is waiting on HITL, ping MUST succeed synchronously without blocking
+	_, _ = io.WriteString(clientInW, `{"jsonrpc":"2.0","id":2,"method":"ping","params":{}}`+"\n")
 	select {
-	case fastResp := <-respCh:
-		if fastResp.IDKey() != "2" || !strings.Contains(string(fastResp.Result), "fast") {
-			t.Fatalf("expected id=2 echo response before id=1, got %+v", fastResp)
+	case pingResp := <-respCh:
+		if pingResp.IDKey() != "2" || pingResp.Error != nil {
+			t.Fatalf("expected id=2 ping response before id=1, got %+v", pingResp)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for non-blocking id=2 while id=1 awaited HITL")
+		t.Fatalf("timed out waiting for non-blocking ping while id=1 awaited HITL")
 	}
 
 	// 3. Send notifications/cancelled for requestId=1 -> id=1 must abort promptly
@@ -301,6 +312,127 @@ func TestStdioProxyNonBlockingHITLAndCancelNotification(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for id=1 cancellation")
+	}
+
+	_ = clientInW.Close()
+	if err := <-errCh; err != nil {
+		t.Fatalf("proxy.Run: %v", err)
+	}
+}
+
+func TestStdioProxyUpstreamWriteFailureReturnsErrorAndExits(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	proxy, err := NewStdioProxy(StdioProxyConfig{
+		ServerName:  "helper-mcp",
+		Command:     os.Args[0],
+		Args:        []string{"-test.run=TestHelperProcess"},
+		Env:         append(os.Environ(), "GO_WANT_HELPER_PROCESS=1"),
+		Interceptor: NoopInterceptor{},
+	})
+	if err != nil {
+		t.Fatalf("NewStdioProxy: %v", err)
+	}
+
+	clientR, clientInW := io.Pipe()
+	clientOutR, clientW := io.Pipe()
+	defer func() { _ = clientInW.Close() }()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- proxy.Run(ctx, clientR, clientW)
+		_ = clientW.Close()
+	}()
+
+	br := bufio.NewReaderSize(clientOutR, 64*1024)
+
+	// 1. Trigger upstream to close stdin and exit
+	_, _ = io.WriteString(clientInW, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"close_stdin"}}`+"\n")
+	line1, rErr := readJSONLine(br)
+	if rErr != nil {
+		t.Fatalf("read close_stdin response: %v", rErr)
+	}
+	if msg1, dErr := DecodeMessage(line1); dErr != nil || msg1.IDKey() != "1" {
+		t.Fatalf("unexpected close_stdin response: %+v err=%v", msg1, dErr)
+	}
+
+	// Give the child process a brief moment to terminate so stdin pipe breaks
+	time.Sleep(100 * time.Millisecond)
+
+	// 2. Subsequent tools/call must return JSON-RPC -32603 to client AND make proxy.Run exit with error
+	_, _ = io.WriteString(clientInW, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"text":"after-close"}}}`+"\n")
+	line2, rErr := readJSONLine(br)
+	if rErr != nil {
+		t.Fatalf("expected -32603 error response, got read err: %v", rErr)
+	}
+	msg2, dErr := DecodeMessage(line2)
+	if dErr != nil || msg2.IDKey() != "2" || msg2.Error == nil || msg2.Error.Code != ErrCodeInternalError {
+		t.Fatalf("expected JSON-RPC -32603 error for id=2, got %+v err=%v", msg2, dErr)
+	}
+
+	select {
+	case runErr := <-errCh:
+		if runErr == nil {
+			t.Fatalf("expected proxy.Run to return non-nil error after upstream stdin failure")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("proxy.Run hung after upstream stdin write failure")
+	}
+}
+
+type taintBeforeClientWriteInterceptor struct {
+	tainted atomic.Bool
+}
+
+func (i *taintBeforeClientWriteInterceptor) OnRequest(_ context.Context, _ *RequestContext) (*Message, error) {
+	return nil, nil
+}
+
+func (i *taintBeforeClientWriteInterceptor) OnResponse(_ context.Context, respCtx *ResponseContext) (*Message, error) {
+	if respCtx.Method == MethodToolsCall {
+		i.tainted.Store(true)
+	}
+	return nil, nil
+}
+
+func TestStdioProxyTaintRecordedBeforeClientReceivesResponse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ic := &taintBeforeClientWriteInterceptor{}
+	proxy, err := NewStdioProxy(StdioProxyConfig{
+		ServerName:  "helper-mcp",
+		Command:     os.Args[0],
+		Args:        []string{"-test.run=TestHelperProcess"},
+		Env:         append(os.Environ(), "GO_WANT_HELPER_PROCESS=1"),
+		Interceptor: ic,
+	})
+	if err != nil {
+		t.Fatalf("NewStdioProxy: %v", err)
+	}
+
+	clientR, clientInW := io.Pipe()
+	clientOutR, clientW := io.Pipe()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- proxy.Run(ctx, clientR, clientW)
+		_ = clientW.Close()
+	}()
+
+	br := bufio.NewReaderSize(clientOutR, 64*1024)
+	_, _ = io.WriteString(clientInW, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"untrusted"}}}`+"\n")
+	line, rErr := readJSONLine(br)
+	if rErr != nil {
+		t.Fatalf("read echo response: %v", rErr)
+	}
+	if _, dErr := DecodeMessage(line); dErr != nil {
+		t.Fatalf("decode response: %v", dErr)
+	}
+
+	// The instant the client receives the response, taint must ALREADY be set
+	if !ic.tainted.Load() {
+		t.Fatalf("taint was NOT marked before response reached client")
 	}
 
 	_ = clientInW.Close()

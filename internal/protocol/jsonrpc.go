@@ -227,6 +227,7 @@ type ToolsListResult struct {
 type ToolCallParams struct {
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments,omitempty"`
+	Meta      json.RawMessage `json:"_meta,omitempty"`
 }
 
 // ToolCallResult models the result payload of MCP tools/call.

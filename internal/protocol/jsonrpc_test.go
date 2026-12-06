@@ -140,3 +140,41 @@ func TestNewErrorResponseAndMCPModels(t *testing.T) {
 		t.Fatalf("unexpected ToolsListResult: %+v", listRes)
 	}
 }
+
+func TestToolCallParamsPreservesMeta(t *testing.T) {
+	raw := []byte(`{"name":"read_file","arguments":{"path":"./a.txt"},"_meta":{"progressToken":"tok-42","caller":"agent"}}`)
+	var params ToolCallParams
+	if err := json.Unmarshal(raw, &params); err != nil {
+		t.Fatalf("unmarshal ToolCallParams: %v", err)
+	}
+	if params.Name != "read_file" {
+		t.Fatalf("name = %q, want read_file", params.Name)
+	}
+	if len(params.Meta) == 0 {
+		t.Fatalf("expected _meta preserved, got empty")
+	}
+	out, err := json.Marshal(params)
+	if err != nil {
+		t.Fatalf("marshal ToolCallParams: %v", err)
+	}
+	var roundTrip map[string]json.RawMessage
+	if err := json.Unmarshal(out, &roundTrip); err != nil {
+		t.Fatalf("unmarshal round-trip: %v", err)
+	}
+	if _, ok := roundTrip["_meta"]; !ok {
+		t.Fatalf("expected _meta key after re-marshaling, got %s", string(out))
+	}
+	canonWant, _ := CanonicalJSON(json.RawMessage(`{"caller":"agent","progressToken":"tok-42"}`))
+	canonGot, _ := CanonicalJSON(roundTrip["_meta"])
+	if string(canonGot) != string(canonWant) {
+		t.Fatalf("_meta mismatch: got %s, want %s", canonGot, canonWant)
+	}
+
+	noMetaOut, err := json.Marshal(ToolCallParams{Name: "ping"})
+	if err != nil {
+		t.Fatalf("marshal without _meta: %v", err)
+	}
+	if string(noMetaOut) != `{"name":"ping"}` {
+		t.Fatalf("expected omitted _meta, got %s", string(noMetaOut))
+	}
+}
