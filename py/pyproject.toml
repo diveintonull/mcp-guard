@@ -4,8 +4,10 @@ version = "0.1.0"
 description = "Static scanning, prompt injection classification, and evaluation suite for mcp-guard"
 requires-python = ">=3.12"
 dependencies = [
+    "agentdojo>=0.1.35",
     "httpx>=0.28",
     "matplotlib>=3.9",
+    "python-dotenv>=1.2.4",
     "pyyaml>=6.0",
 ]
 

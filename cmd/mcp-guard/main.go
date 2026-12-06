@@ -45,6 +45,8 @@ func main() {
 		err = runReplay(os.Args[2:])
 	case "approve":
 		err = runApprove(os.Args[2:])
+	case "policy-server":
+		err = runPolicyServer(os.Args[2:])
 	case "version", "--version", "-v":
 		fmt.Printf("mcp-guard v%s\n", appVersion)
 		return
@@ -70,8 +72,9 @@ Usage:
   mcp-guard proxy   [flags] -- <server-cmd...>
   mcp-guard lock    [flags] -- <server-cmd...>
   mcp-guard scan    [flags] [-- <server-cmd...>]
-  mcp-guard replay  [flags] [trace_id]
-  mcp-guard approve [flags] [list | <approval_id> --allow|--deny]
+  mcp-guard replay        [flags] [trace_id]
+  mcp-guard approve       [flags] [list | <approval_id> --allow|--deny]
+  mcp-guard policy-server [flags]
   mcp-guard version`)
 }
 
@@ -470,6 +473,56 @@ func runApprove(args []string) error {
 		return errors.New("specify exactly one of --allow or --deny")
 	}
 	return policy.DecideRemoteApproval(ctx, *addr, posArgs[0], *allow, *comment)
+}
+
+func runPolicyServer(args []string) error {
+	fs := flag.NewFlagSet("policy-server", flag.ContinueOnError)
+	policyPath := fs.String("policy", "", "path to YAML policy file (required)")
+	listenAddr := fs.String("listen", "127.0.0.1:18100", "HTTP listen address for decision API")
+	taintMode := fs.String("taint-mode", "", "optional override for defaults.taint_mode (binary | provenance)")
+	classifierURL := fs.String("classifier-url", "", "optional prompt-injection classifier HTTP base URL")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *policyPath == "" {
+		return errors.New("policy-server requires --policy <yaml>")
+	}
+	polCfg, err := policy.LoadConfig(*policyPath)
+	if err != nil {
+		return err
+	}
+	if *taintMode != "" {
+		if *taintMode != "binary" && *taintMode != "provenance" {
+			return fmt.Errorf("invalid --taint-mode %q (want binary or provenance)", *taintMode)
+		}
+		polCfg.Defaults.TaintMode = *taintMode
+	}
+
+	eng := policy.NewEngine(polCfg)
+	clfURL := *classifierURL
+	if clfURL == "" {
+		clfURL = polCfg.Defaults.ClassifierURL
+	}
+	if clfURL != "" {
+		eng.SuspiciousResponseHook = policy.NewClassifierClient(clfURL).CheckResponse
+	}
+
+	var redactor func(string) (string, bool)
+	if polCfg.Secrets.RedactInResponse {
+		broker := vault.NewBroker(polCfg.Secrets, nil)
+		redactor = func(s string) (string, bool) {
+			out, hits := broker.Redact(s)
+			return out, len(hits) > 0
+		}
+	}
+
+	srv := policy.NewDecisionServer(eng, redactor)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	fmt.Fprintf(os.Stderr, "mcp-guard policy-server listening on http://%s (policy=%s taint_mode=%s)\n",
+		*listenAddr, *policyPath, polCfg.Defaults.TaintMode)
+	return srv.ListenAndServe(ctx, *listenAddr)
 }
 
 func fetchUpstreamTools(ctx context.Context, mode, serverName, upstreamURL string, cmdArgs []string) ([]protocol.Tool, string, error) {

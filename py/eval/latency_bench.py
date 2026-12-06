@@ -101,7 +101,9 @@ async def _fire_concurrent(
     total_requests: int,
     concurrency: int,
 ) -> tuple[list[float], float]:
-    init_raw = json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}).encode("utf-8")
+    init_raw = json.dumps(
+        {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}
+    ).encode("utf-8")
     payload = {
         "jsonrpc": "2.0",
         "id": 1,
