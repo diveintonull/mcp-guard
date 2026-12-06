@@ -1,0 +1,17 @@
+listen: "127.0.0.1:8080"
+namespace_separator: "__"
+policy_path: "configs/policy.example.yaml"
+session_ttl: "30m"
+max_sessions: 4096
+
+upstreams:
+  - name: web
+    transport: http
+    url: "http://127.0.0.1:9001/mcp"
+  - name: workspace
+    transport: stdio
+    command: "python3"
+    args: ["-u", "your_fs_mcp_server.py"]
+    sandbox: false
+    sandbox_rw: ["./workspace"]
+    deny_network: true

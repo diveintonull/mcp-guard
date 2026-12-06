@@ -171,11 +171,16 @@ func (p *HTTPProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = r.Body.Close() }()
 
-	msg, err := DecodeMessage(body)
+	msgs, isBatch, err := DecodeBatchOrSingle(body)
 	if err != nil {
 		writeJSONResponse(w, http.StatusOK, "", NewErrorResponse(nil, ErrCodeParseError, err.Error(), nil))
 		return
 	}
+	if isBatch {
+		p.handleBatchPost(w, r, msgs)
+		return
+	}
+	msg := msgs[0]
 
 	headerScope := strings.TrimSpace(r.Header.Get(HeaderMCPGuardScope))
 	var (
@@ -325,6 +330,163 @@ func (p *HTTPProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(HeaderMCPSessionID, sessionID)
 	}
 	w.WriteHeader(upResp.StatusCode)
+	_, _ = w.Write(outBytes)
+}
+
+func (p *HTTPProxy) handleBatchPost(w http.ResponseWriter, r *http.Request, msgs []*Message) {
+	headerScope := strings.TrimSpace(r.Header.Get(HeaderMCPGuardScope))
+	reqSessID := strings.TrimSpace(r.Header.Get(HeaderMCPSessionID))
+	var (
+		sessionID  string
+		upstreamID string
+		boundScope string
+	)
+
+	hasInit := false
+	for _, m := range msgs {
+		if m.Method == MethodInitialize {
+			hasInit = true
+			break
+		}
+	}
+	if hasInit && reqSessID == "" {
+		var genErr error
+		sessionID, boundScope, genErr = p.createSession(headerScope)
+		if genErr != nil {
+			writeJSONResponse(w, http.StatusInternalServerError, "", NewErrorResponse(nil, ErrCodeInternalError, genErr.Error(), nil))
+			return
+		}
+	} else {
+		if reqSessID == "" {
+			writeJSONResponse(w, http.StatusBadRequest, "", NewErrorResponse(nil, ErrCodeInvalidRequest, "missing Mcp-Session-Id header; initialize session first", nil))
+			return
+		}
+		var lookupErr, scopeErr error
+		upstreamID, boundScope, lookupErr, scopeErr = p.lookupAndTouchSession(reqSessID, headerScope)
+		if lookupErr != nil {
+			writeJSONResponse(w, http.StatusBadRequest, "", NewErrorResponse(nil, ErrCodeInvalidRequest, lookupErr.Error(), nil))
+			return
+		}
+		if scopeErr != nil {
+			writeJSONResponse(w, http.StatusForbidden, reqSessID, NewErrorResponse(nil, ErrCodePolicyDenied, scopeErr.Error(), map[string]any{
+				"rule": "scope_change_rejected",
+			}))
+			return
+		}
+		sessionID = reqSessID
+	}
+
+	responses := make([]*Message, 0, len(msgs))
+	for _, msg := range msgs {
+		meta := map[string]any{}
+		if boundScope != "" {
+			meta["guard_scope"] = boundScope
+		}
+		start := time.Now()
+		reqCtx := &RequestContext{
+			SessionID:  sessionID,
+			Server:     p.cfg.ServerName,
+			Method:     msg.Method,
+			Message:    msg.Clone(),
+			ReceivedAt: start,
+			Metadata:   meta,
+		}
+		blockResp, icErr := p.ic.OnRequest(r.Context(), reqCtx)
+		if icErr != nil {
+			if msg.IsRequest() {
+				responses = append(responses, NewErrorResponse(msg.ID, ErrCodeInternalError, icErr.Error(), nil))
+			}
+			continue
+		}
+		if blockResp != nil {
+			if msg.IsRequest() {
+				if blockResp.ID == nil {
+					blockResp.ID = jsonRawCopy(msg.ID)
+				}
+				responses = append(responses, blockResp)
+			}
+			continue
+		}
+
+		forwarded := reqCtx.Message
+		if forwarded == nil {
+			forwarded = msg
+		}
+		reqOverhead := time.Since(start)
+		forwardBody, encErr := EncodeMessage(forwarded)
+		if encErr != nil {
+			if msg.IsRequest() {
+				responses = append(responses, NewErrorResponse(msg.ID, ErrCodeInternalError, encErr.Error(), nil))
+			}
+			continue
+		}
+
+		targetURL := p.resolveTargetURL(r)
+		upReq, reqErr := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(forwardBody))
+		if reqErr != nil {
+			if msg.IsRequest() {
+				responses = append(responses, NewErrorResponse(msg.ID, ErrCodeInternalError, reqErr.Error(), nil))
+			}
+			continue
+		}
+		copyRequestHeaders(r.Header, upReq.Header)
+		if upstreamID != "" {
+			upReq.Header.Set(HeaderMCPSessionID, upstreamID)
+		} else {
+			upReq.Header.Del(HeaderMCPSessionID)
+		}
+		if upReq.Header.Get("Content-Type") == "" {
+			upReq.Header.Set("Content-Type", "application/json")
+		}
+		if p.cfg.HeaderInjector != nil {
+			p.cfg.HeaderInjector(p.cfg.ServerName, upReq.Header)
+		}
+
+		upStart := time.Now()
+		upResp, doErr := p.client.Do(upReq)
+		if doErr != nil {
+			if msg.IsRequest() {
+				responses = append(responses, NewErrorResponse(msg.ID, ErrCodeInternalError, "upstream request failed: "+doErr.Error(), nil))
+			}
+			continue
+		}
+		upstreamDuration := time.Since(upStart)
+		if upSess := strings.TrimSpace(upResp.Header.Get(HeaderMCPSessionID)); upSess != "" {
+			upstreamID = upSess
+			p.setUpstreamSessionID(sessionID, upSess)
+		}
+		respBytes, readErr := io.ReadAll(io.LimitReader(upResp.Body, 32*1024*1024))
+		_ = upResp.Body.Close()
+		if readErr != nil || len(bytes.TrimSpace(respBytes)) == 0 {
+			continue
+		}
+		respMsg, decErr := DecodeMessage(respBytes)
+		if decErr != nil {
+			continue
+		}
+		finalMsg := p.runResponseInterceptor(r.Context(), sessionID, forwarded, respMsg, upstreamDuration, reqOverhead, reqCtx.Metadata)
+		if msg.IsRequest() {
+			responses = append(responses, finalMsg)
+		}
+	}
+
+	if len(responses) == 0 {
+		if sessionID != "" {
+			w.Header().Set(HeaderMCPSessionID, sessionID)
+		}
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	outBytes, err := EncodeBatch(responses)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if sessionID != "" {
+		w.Header().Set(HeaderMCPSessionID, sessionID)
+	}
+	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(outBytes)
 }
 

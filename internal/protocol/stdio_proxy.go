@@ -136,7 +136,7 @@ func (p *StdioProxy) Run(ctx context.Context, clientIn io.Reader, clientOut io.W
 	// Upstream -> Client
 	go func() {
 		defer wg.Done()
-		if err := p.pumpUpstreamToClient(runCtx, upOut, clientOut); err != nil && !errors.Is(err, io.EOF) {
+		if err := p.pumpUpstreamToClient(runCtx, upOut, clientOut, upIn); err != nil && !errors.Is(err, io.EOF) {
 			errCh <- fmt.Errorf("upstream->client: %w", err)
 		}
 	}()
@@ -338,12 +338,12 @@ func (p *StdioProxy) cancelInflightFromNotification(msg *Message) {
 	p.deletePending(idKey)
 }
 
-func (p *StdioProxy) pumpUpstreamToClient(ctx context.Context, upOut io.Reader, clientOut io.Writer) error {
+func (p *StdioProxy) pumpUpstreamToClient(ctx context.Context, upOut io.Reader, clientOut io.Writer, upIn io.Writer) error {
 	reader := bufio.NewReaderSize(upOut, 64*1024)
 	for {
 		line, err := readJSONLine(reader)
 		if len(line) > 0 {
-			if handleErr := p.handleUpstreamLine(ctx, line, clientOut); handleErr != nil {
+			if handleErr := p.handleUpstreamLine(ctx, line, clientOut, upIn); handleErr != nil {
 				return handleErr
 			}
 		}
@@ -353,15 +353,47 @@ func (p *StdioProxy) pumpUpstreamToClient(ctx context.Context, upOut io.Reader, 
 	}
 }
 
-func (p *StdioProxy) handleUpstreamLine(ctx context.Context, line []byte, clientOut io.Writer) error {
+func (p *StdioProxy) handleUpstreamLine(ctx context.Context, line []byte, clientOut io.Writer, upIn io.Writer) error {
 	msg, err := DecodeMessage(line)
 	if err != nil {
 		p.logger.Warn("invalid upstream json-rpc message, forwarding raw", "error", err)
 		return p.writeClientRawLine(clientOut, line)
 	}
 
-	// Server-initiated notifications or requests without a matching client request pass straight through.
+	// Server-initiated requests (such as sampling/createMessage) are intercepted before reaching the client.
 	if msg.Method != "" && !msg.IsResponse() {
+		if msg.Method == MethodSamplingCreate {
+			meta := map[string]any{"direction": "server_to_client"}
+			if p.cfg.Scope != "" {
+				meta["guard_scope"] = p.cfg.Scope
+			}
+			reqCtx := &RequestContext{
+				SessionID:  p.cfg.SessionID,
+				Server:     p.cfg.ServerName,
+				Method:     msg.Method,
+				Message:    msg.Clone(),
+				ReceivedAt: time.Now(),
+				Metadata:   meta,
+			}
+			blockResp, icErr := p.ic.OnRequest(ctx, reqCtx)
+			if icErr != nil {
+				blockResp = NewErrorResponse(msg.ID, ErrCodeInternalError, icErr.Error(), nil)
+			}
+			if blockResp != nil {
+				if msg.IsRequest() {
+					if blockResp.ID == nil {
+						blockResp.ID = jsonRawCopy(msg.ID)
+					}
+					if enc, encErr := EncodeMessage(blockResp); encErr == nil {
+						enc = append(enc, '\n')
+						p.upWriteMu.Lock()
+						_, _ = upIn.Write(enc)
+						p.upWriteMu.Unlock()
+					}
+				}
+				return nil
+			}
+		}
 		return p.writeClientMessage(clientOut, msg)
 	}
 

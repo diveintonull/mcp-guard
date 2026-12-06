@@ -41,6 +41,23 @@ func LoadTrace(dir, traceID string) ([]Record, error) {
 	return loadFromJSONL(jsonlPath)
 }
 
+// LoadAllTraces loads all recorded spans across all trace IDs in dir (for shadow-mode policy diff).
+func LoadAllTraces(dir string) ([]Record, error) {
+	summaries, err := ListTraces(dir)
+	if err != nil {
+		return nil, err
+	}
+	var all []Record
+	for _, s := range summaries {
+		recs, lErr := LoadTrace(dir, s.TraceID)
+		if lErr != nil {
+			continue
+		}
+		all = append(all, recs...)
+	}
+	return all, nil
+}
+
 // ListTraces returns summaries of all traces stored in SQLite or JSONL files.
 func ListTraces(dir string) ([]TraceSummary, error) {
 	if dir == "" {
@@ -146,7 +163,7 @@ func loadFromSQLite(dbPath, traceID string) ([]Record, error) {
 	rows, err := db.Query(`SELECT
 		trace_id, span_id, timestamp, server, tool, args_json,
 		session_taint, decision, policy_rule, gateway_overhead_ms,
-		response_status, redacted_fields_json
+		response_status, redacted_fields_json, prev_hash, entry_hash
 		FROM trace_spans WHERE trace_id = ? ORDER BY id ASC`, traceID)
 	if err != nil {
 		return nil, err
@@ -170,6 +187,8 @@ func loadFromSQLite(dbPath, traceID string) ([]Record, error) {
 			&rec.GatewayOverheadMs,
 			&rec.ResponseStatus,
 			&redactedStr,
+			&rec.PrevHash,
+			&rec.EntryHash,
 		); err != nil {
 			return nil, err
 		}

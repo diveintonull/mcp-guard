@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>mcp-guard Security Console</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --border: #30363d; --text: #e6edf3;
+    --muted: #8b949e; --allow: #2ea043; --deny: #f85149; --hitl: #d29922; --accent: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 14px 24px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: 0.3px; }
+  header .links a { color: var(--accent); text-decoration: none; margin-left: 16px; font-size: 13px; }
+  main { max-width: 1320px; margin: 0 auto; padding: 20px 24px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
+  .card .label { font-size: 12px; color: var(--muted); text-transform: uppercase; }
+  .card .val { font-size: 26px; font-weight: 700; margin-top: 4px; }
+  .section { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 18px; overflow: hidden; }
+  .section-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--border); font-weight: 600; font-size: 14px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .b-allow { background: rgba(46,160,67,0.18); color: #3fb950; }
+  .b-deny { background: rgba(248,81,73,0.18); color: #ff7b72; }
+  .b-hitl { background: rgba(210,153,34,0.2); color: #e3b341; }
+  .b-tainted { background: rgba(248,81,73,0.18); color: #ffa198; }
+  .b-clean { background: rgba(88,166,255,0.15); color: #79c0ff; }
+  button { cursor: pointer; border: 1px solid var(--border); background: #21262d; color: var(--text); border-radius: 6px; padding: 5px 10px; font-size: 12px; }
+  button.ok { background: #238636; border-color: #2ea043; }
+  button.no { background: #da3633; border-color: #f85149; margin-left: 6px; }
+  .empty { padding: 18px; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>mcp-guard · Runtime Security Console</h1>
+  <div class="links">
+    <span id="status" style="font-size:12px;color:#3fb950;">● SSE Live</span>
+    <a href="/metrics" target="_blank">/metrics (Prometheus)</a>
+    <a href="/api/stats" target="_blank">/api/stats</a>
+  </div>
+</header>
+<main>
+  <div class="kpis">
+    <div class="card"><div class="label">Total Tool Calls</div><div class="val" id="k-total">0</div></div>
+    <div class="card"><div class="label">Blocked</div><div class="val" id="k-blocked" style="color:var(--deny)">0</div></div>
+    <div class="card"><div class="label">Tainted Spans</div><div class="val" id="k-tainted" style="color:var(--hitl)">0</div></div>
+    <div class="card"><div class="label">Secrets Redacted</div><div class="val" id="k-redacted" style="color:var(--accent)">0</div></div>
+    <div class="card"><div class="label">Pending HITL</div><div class="val" id="k-hitl">0</div></div>
+    <div class="card"><div class="label">Policy Reloads</div><div class="val" id="k-reloads">0</div></div>
+  </div>
+
+  <div class="section">
+    <div class="section-head"><span>Pending HITL Approvals</span><button onclick="refreshHITL()">Refresh</button></div>
+    <div id="hitl-body" class="empty">No pending approvals.</div>
+  </div>
+
+  <div class="section">
+    <div class="section-head"><span>Live Audit Stream (SHA-256 Hash-Chained)</span><span style="font-size:12px;color:var(--muted)">Latest 200 spans</span></div>
+    <table>
+      <thead>
+        <tr><th>Time</th><th>Server / Tool</th><th>Taint</th><th>Decision</th><th>Rule</th><th>Overhead</th><th>Hash</th></tr>
+      </thead>
+      <tbody id="events-body"></tbody>
+    </table>
+  </div>
+</main>
+<script>
+const rows = [];
+function esc(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function decisionBadge(d){
+  if(d==='ALLOW'||d==='HITL_APPROVED') return `<span class="badge b-allow">${esc(d)}</span>`;
+  if(d && d.includes('HITL')) return `<span class="badge b-hitl">${esc(d)}</span>`;
+  return `<span class="badge b-deny">${esc(d)}</span>`;
+}
+function taintBadge(t){
+  return t==='TAINTED' ? '<span class="badge b-tainted">TAINTED</span>' : '<span class="badge b-clean">CLEAN</span>';
+}
+function renderEvents(){
+  const tb = document.getElementById('events-body');
+  tb.innerHTML = rows.slice(0, 100).map(r => `<tr>
+    <td><code>${esc(r.timestamp)}</code></td>
+    <td><strong>${esc(r.server)}</strong> / <code>${esc(r.tool)}</code></td>
+    <td>${taintBadge(r.session_taint)}</td>
+    <td>${decisionBadge(r.decision)}</td>
+    <td><code>${esc(r.policy_rule)}</code></td>
+    <td><code>${Number(r.gateway_overhead_ms||0).toFixed(3)}ms</code></td>
+    <td><code>${esc((r.entry_hash||'').slice(0,10))}</code></td>
+  </tr>`).join('');
+}
+async function refreshStats(){
+  const s = await fetch('/api/stats').then(r=>r.json());
+  document.getElementById('k-total').textContent = s.total_calls;
+  document.getElementById('k-blocked').textContent = s.blocked_calls;
+  document.getElementById('k-tainted').textContent = s.tainted_spans;
+  document.getElementById('k-redacted').textContent = s.redacted_spans;
+  document.getElementById('k-hitl').textContent = s.pending_hitl;
+  document.getElementById('k-reloads').textContent = s.policy_reloads;
+  if(rows.length === 0 && Array.isArray(s.recent)){
+    s.recent.slice().reverse().forEach(x => rows.push(x));
+    renderEvents();
+  }
+}
+async function refreshHITL(){
+  const list = await fetch('/api/hitl').then(r=>r.json());
+  const box = document.getElementById('hitl-body');
+  if(!list || list.length === 0){ box.innerHTML = '<div class="empty">No pending approvals.</div>'; return; }
+  box.innerHTML = `<table><thead><tr><th>ID</th><th>Server / Tool</th><th>Rule</th><th>Args</th><th>Action</th></tr></thead><tbody>` +
+    list.map(q => `<tr>
+      <td><code>${esc(q.id)}</code></td>
+      <td>${esc(q.server)} / <code>${esc(q.tool)}</code></td>
+      <td><code>${esc(q.rule)}</code></td>
+      <td><code>${esc(JSON.stringify(q.args))}</code></td>
+      <td>
+        <button class="ok" onclick="decide('${esc(q.id)}', true)">Approve</button>
+        <button class="no" onclick="decide('${esc(q.id)}', false)">Deny</button>
+      </td>
+    </tr>`).join('') + '</tbody></table>';
+}
+async function decide(id, approved){
+  await fetch('/api/hitl/' + encodeURIComponent(id), {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({approved, by: 'web-console', comment: approved ? 'approved in UI' : 'denied in UI'})
+  });
+  refreshHITL(); refreshStats();
+}
+refreshStats(); refreshHITL();
+setInterval(()=>{refreshStats(); refreshHITL();}, 3000);
+const es = new EventSource('/api/events');
+es.onmessage = ev => {
+  try {
+    const rec = JSON.parse(ev.data);
+    rows.unshift(rec);
+    if(rows.length > 200) rows.pop();
+    renderEvents();
+    refreshStats();
+  } catch(e){}
+};
+es.onerror = () => { document.getElementById('status').textContent = '● Reconnecting...'; };
+</script>
+</body>
+</html>

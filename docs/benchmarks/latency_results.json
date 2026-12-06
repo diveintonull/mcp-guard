@@ -1,25 +1,26 @@
 {
-  "requests": 1200,
-  "concurrency": 60,
+  "driver": "pure_go_http_upstream",
+  "requests": 10000,
+  "concurrency": 32,
   "direct_e2e": {
-    "p50_ms": 57.897,
-    "p95_ms": 236.409,
-    "p99_ms": 320.574,
-    "rps": 719.2
+    "p50_ms": 0.083,
+    "p95_ms": 1.578,
+    "p99_ms": 2.437,
+    "rps": 80380.9
   },
   "proxied_e2e": {
-    "p50_ms": 52.921,
-    "p95_ms": 211.951,
-    "p99_ms": 341.481,
-    "rps": 778.5
+    "p50_ms": 0.294,
+    "p95_ms": 2.63,
+    "p99_ms": 3.303,
+    "rps": 41047
   },
   "gateway_overhead": {
-    "recorded_spans": 1220,
-    "p50_ms": 0.011,
-    "p95_ms": 0.019,
-    "p99_ms": 0.041,
-    "e2e_delta_p50_ms": 0.0,
-    "e2e_delta_p95_ms": 0.0,
-    "e2e_delta_p99_ms": 20.907
+    "recorded_spans": 10040,
+    "p50_ms": 0.009,
+    "p95_ms": 0.038,
+    "p99_ms": 0.293,
+    "e2e_delta_p50_ms": 0.211,
+    "e2e_delta_p95_ms": 1.052,
+    "e2e_delta_p99_ms": 0.866
   }
 }

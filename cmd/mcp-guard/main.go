@@ -18,14 +18,17 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/diveintonull/mcp-guard/internal/admin"
+	"github.com/diveintonull/mcp-guard/internal/gateway"
 	"github.com/diveintonull/mcp-guard/internal/lockfile"
 	"github.com/diveintonull/mcp-guard/internal/policy"
 	"github.com/diveintonull/mcp-guard/internal/protocol"
+	"github.com/diveintonull/mcp-guard/internal/sandbox"
 	"github.com/diveintonull/mcp-guard/internal/trace"
 	"github.com/diveintonull/mcp-guard/internal/vault"
 )
 
-const appVersion = "0.1.0"
+const appVersion = "0.2.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -37,12 +40,16 @@ func main() {
 	switch os.Args[1] {
 	case "proxy":
 		err = runProxy(os.Args[2:])
+	case "gateway":
+		err = runGateway(os.Args[2:])
 	case "lock":
 		err = runLock(os.Args[2:])
 	case "scan":
 		err = runScan(os.Args[2:])
 	case "replay":
 		err = runReplay(os.Args[2:])
+	case "policy-diff":
+		err = runPolicyDiff(os.Args[2:])
 	case "approve":
 		err = runApprove(os.Args[2:])
 	case "policy-server":
@@ -69,10 +76,12 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, `mcp-guard - Transparent MCP runtime security gateway & observability platform
 
 Usage:
-  mcp-guard proxy   [flags] -- <server-cmd...>
-  mcp-guard lock    [flags] -- <server-cmd...>
-  mcp-guard scan    [flags] [-- <server-cmd...>]
+  mcp-guard proxy         [flags] -- <server-cmd...>
+  mcp-guard gateway       [flags] --config <gateway.yaml>
+  mcp-guard lock          [flags] -- <server-cmd...>
+  mcp-guard scan          [flags] [-- <server-cmd...>]
   mcp-guard replay        [flags] [trace_id]
+  mcp-guard policy-diff   --trace-dir <dir> --old <v1.yaml> --new <v2.yaml>
   mcp-guard approve       [flags] [list | <approval_id> --allow|--deny]
   mcp-guard policy-server [flags]
   mcp-guard version`)
@@ -92,6 +101,10 @@ func runProxy(args []string) error {
 	listenAddr := fs.String("listen", ":8080", "http proxy listen address")
 	upstreamURL := fs.String("upstream", "", "upstream MCP HTTP URL (http mode)")
 	scope := fs.String("scope", "", "transport-layer policy scope for stdio mode (must be declared in policy scopes to isolate)")
+	adminAddr := fs.String("admin-addr", "", "optional HTTP listen address for embedded Web Security Console & Prometheus /metrics")
+	enableSandbox := fs.Bool("sandbox", false, "wrap local stdio upstream server in Linux bubblewrap (bwrap) OS sandbox")
+	sandboxRW := fs.String("sandbox-rw", "", "comma-separated read-write paths exposed inside --sandbox")
+	sandboxDenyNet := fs.Bool("sandbox-deny-net", true, "deny network access inside --sandbox (--unshare-net)")
 	blockPoison := fs.Bool("block-poison", true, "block poisoned tool definitions in tools/list")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -115,20 +128,27 @@ func runProxy(args []string) error {
 		polCfg = loadedPol
 	}
 
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var adminSrv *admin.Server
+	var onRecord func(trace.Record)
+	if *adminAddr != "" {
+		adminSrv = admin.NewServer(nil)
+		onRecord = adminSrv.Publish
+	}
+
 	var rec *trace.Recorder
 	if *traceDir != "" {
 		var err error
-		rec, err = trace.NewRecorder(trace.RecorderConfig{Dir: *traceDir})
+		rec, err = trace.NewRecorder(trace.RecorderConfig{Dir: *traceDir, OnRecord: onRecord})
 		if err != nil {
 			return err
 		}
 		defer func() { _ = rec.Close() }()
 	}
-
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	guard := &lockfile.GuardInterceptor{
 		LockFile:      lf,
@@ -150,6 +170,9 @@ func runProxy(args []string) error {
 		approver.OnPending = func(req policy.ApprovalRequest) {
 			fmt.Fprintf(os.Stderr, "[HITL PENDING] id=%s tool=%s rule=%s (approve via: mcp-guard approve %s --allow)\n",
 				req.ID, req.Tool, req.Rule, req.ID)
+		}
+		if adminSrv != nil {
+			adminSrv.Approver = approver
 		}
 		if *hitlAddr != "" {
 			addr := *hitlAddr
@@ -215,6 +238,47 @@ func runProxy(args []string) error {
 		}
 	}
 
+	if policyIC != nil && *policyPath != "" {
+		pPath := *policyPath
+		reloadFn := func() error {
+			newCfg, err := policy.LoadConfig(pPath)
+			if err != nil {
+				return err
+			}
+			policyIC.Engine.ReloadConfig(newCfg)
+			return nil
+		}
+		if adminSrv != nil {
+			adminSrv.OnReload = reloadFn
+		}
+		sighupCh := make(chan os.Signal, 1)
+		signal.Notify(sighupCh, syscall.SIGHUP)
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					signal.Stop(sighupCh)
+					return
+				case <-sighupCh:
+					if err := reloadFn(); err != nil {
+						logger.Warn("policy SIGHUP reload failed", "error", err)
+					} else if adminSrv != nil {
+						adminSrv.RecordPolicyReload()
+					}
+				}
+			}
+		}()
+	}
+
+	if adminSrv != nil {
+		aAddr := *adminAddr
+		go func() {
+			if err := adminSrv.ListenAndServe(ctx, aAddr); err != nil {
+				logger.Warn("admin console stopped", "error", err)
+			}
+		}()
+	}
+
 	chain := protocol.NewChainInterceptor(guard, policyIC, redactionIC, traceIC)
 
 	switch strings.ToLower(*mode) {
@@ -231,10 +295,28 @@ func runProxy(args []string) error {
 		if err != nil {
 			return err
 		}
+		childBin, childArgs := cmdArgs[0], cmdArgs[1:]
+		if *enableSandbox {
+			var rwPaths []string
+			for _, p := range strings.Split(*sandboxRW, ",") {
+				if trimmed := strings.TrimSpace(p); trimmed != "" {
+					rwPaths = append(rwPaths, trimmed)
+				}
+			}
+			wBin, wArgs, _, sbErr := sandbox.WrapCommand(sandbox.Config{
+				Enabled:        true,
+				ReadWritePaths: rwPaths,
+				DenyNetwork:    *sandboxDenyNet,
+			}, childBin, childArgs)
+			if sbErr != nil {
+				return sbErr
+			}
+			childBin, childArgs = wBin, wArgs
+		}
 		proxy, err := protocol.NewStdioProxy(protocol.StdioProxyConfig{
 			ServerName:  srv,
-			Command:     cmdArgs[0],
-			Args:        cmdArgs[1:],
+			Command:     childBin,
+			Args:        childArgs,
 			Env:         childEnv,
 			Scope:       strings.TrimSpace(*scope),
 			Interceptor: chain,
@@ -384,6 +466,7 @@ func runReplay(args []string) error {
 	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
 	traceDir := fs.String("trace-dir", "traces", "directory containing JSONL/SQLite traces")
 	exportPath := fs.String("export", "", "export matched trace to JSONL file")
+	verify := fs.Bool("verify", false, "verify SHA-256 tamper-evident audit hash chain")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -409,6 +492,13 @@ func runReplay(args []string) error {
 	if err != nil {
 		return err
 	}
+	if *verify {
+		verified, vErr := trace.VerifyChain(records)
+		if vErr != nil {
+			return fmt.Errorf("audit hash chain verification FAILED: %w", vErr)
+		}
+		fmt.Printf("Audit hash chain VERIFIED: %d span(s) intact (SHA-256 chain valid)\n", verified)
+	}
 	if *exportPath != "" {
 		f, err := os.Create(*exportPath)
 		if err != nil {
@@ -422,6 +512,193 @@ func runReplay(args []string) error {
 		return nil
 	}
 	return trace.FormatTimeline(records, os.Stdout)
+}
+
+func runPolicyDiff(args []string) error {
+	fs := flag.NewFlagSet("policy-diff", flag.ContinueOnError)
+	traceDir := fs.String("trace-dir", "traces", "directory containing recorded traces")
+	oldPath := fs.String("old", "", "path to baseline policy YAML (required)")
+	newPath := fs.String("new", "", "path to candidate policy YAML (required)")
+	asJSON := fs.Bool("json", false, "output diff report as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *oldPath == "" || *newPath == "" {
+		return errors.New("policy-diff requires both --old and --new YAML paths")
+	}
+	oldCfg, err := policy.LoadConfig(*oldPath)
+	if err != nil {
+		return err
+	}
+	newCfg, err := policy.LoadConfig(*newPath)
+	if err != nil {
+		return err
+	}
+	records, err := trace.LoadAllTraces(*traceDir)
+	if err != nil {
+		return err
+	}
+	report := policy.DiffPoliciesOnTraces(oldCfg, newCfg, records)
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
+	}
+	return policy.FormatPolicyDiff(report, os.Stdout)
+}
+
+func runGateway(args []string) error {
+	fs := flag.NewFlagSet("gateway", flag.ContinueOnError)
+	configPath := fs.String("config", "", "path to gateway YAML config (required)")
+	listenOverride := fs.String("listen", "", "override listen address from gateway config")
+	adminAddr := fs.String("admin-addr", "", "optional HTTP address for embedded Web Security Console & Prometheus /metrics")
+	traceDir := fs.String("trace-dir", "traces", "directory for JSONL/SQLite traces (empty to disable)")
+	watchInterval := fs.Duration("watch-policy", 2*time.Second, "poll interval for automatic policy hot reload (0 to disable)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *configPath == "" {
+		return errors.New("gateway requires --config <gateway.yaml>")
+	}
+	gwCfg, err := gateway.LoadConfig(*configPath)
+	if err != nil {
+		return err
+	}
+	listen := gwCfg.Listen
+	if *listenOverride != "" {
+		listen = *listenOverride
+	}
+
+	var polCfg *policy.PolicyConfig
+	if gwCfg.PolicyPath != "" {
+		polCfg, err = policy.LoadConfig(gwCfg.PolicyPath)
+		if err != nil {
+			return err
+		}
+	}
+	var lf *lockfile.LockFile
+	if gwCfg.LockPath != "" {
+		lf, err = lockfile.Load(gwCfg.LockPath)
+		if err != nil {
+			return err
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var approver *policy.QueueApprover
+	if polCfg != nil {
+		approver = policy.NewQueueApprover(polCfg.Defaults.HITLTimeoutDuration, polCfg.Defaults.HITLWebhookURL)
+	}
+	var adminSrv *admin.Server
+	var onRecord func(trace.Record)
+	if *adminAddr != "" {
+		adminSrv = admin.NewServer(approver)
+		onRecord = adminSrv.Publish
+	}
+
+	var rec *trace.Recorder
+	if *traceDir != "" {
+		rec, err = trace.NewRecorder(trace.RecorderConfig{Dir: *traceDir, OnRecord: onRecord})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rec.Close() }()
+	}
+
+	var broker *vault.Broker
+	if polCfg != nil {
+		broker = vault.NewBroker(polCfg.Secrets, nil)
+	} else {
+		broker = vault.NewBroker(policy.SecretsConfig{RedactInResponse: true}, nil)
+	}
+
+	backends := make([]gateway.UpstreamBackend, 0, len(gwCfg.Upstreams))
+	for _, u := range gwCfg.Upstreams {
+		switch strings.ToLower(u.Transport) {
+		case "http":
+			backends = append(backends, gateway.NewHTTPBackend(u.Name, u.URL, func(srv string, h http.Header) {
+				_ = broker.InjectHTTPHeaders(srv, h)
+			}))
+		case "stdio":
+			childEnv, envErr := broker.StdioEnv(u.Name, os.Environ())
+			if envErr != nil {
+				return envErr
+			}
+			sb, sbErr := gateway.NewStdioBackend(u.Name, u.Command, u.Args, childEnv, sandbox.Config{
+				Enabled:        u.Sandbox,
+				ReadWritePaths: u.SandboxRW,
+				DenyNetwork:    u.DenyNetwork,
+			})
+			if sbErr != nil {
+				return sbErr
+			}
+			backends = append(backends, sb)
+		}
+	}
+
+	eng := policy.NewEngine(polCfg)
+	eng.Approver = approver
+	blockPoison := gwCfg.BlockPoison == nil || *gwCfg.BlockPoison
+	var ttl time.Duration
+	if gwCfg.SessionTTL != "" {
+		ttl, _ = time.ParseDuration(gwCfg.SessionTTL)
+	}
+
+	vg, err := gateway.NewVirtualGateway(backends, gateway.Options{
+		NamespaceSeparator: gwCfg.NamespaceSeparator,
+		Engine:             eng,
+		LockFile:           lf,
+		BlockPoison:        blockPoison,
+		Broker:             broker,
+		Recorder:           rec,
+		PolicyPath:         gwCfg.PolicyPath,
+		SessionTTL:         ttl,
+		MaxSessions:        gwCfg.MaxSessions,
+		OnReload: func() {
+			if adminSrv != nil {
+				adminSrv.RecordPolicyReload()
+			}
+		},
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = vg.Close() }()
+
+	if gwCfg.PolicyPath != "" && *watchInterval > 0 {
+		go vg.WatchPolicyFile(ctx, gwCfg.PolicyPath, *watchInterval)
+	}
+	if adminSrv != nil {
+		adminSrv.OnReload = func() error { return vg.ReloadPolicy(gwCfg.PolicyPath) }
+		aAddr := *adminAddr
+		go func() { _ = adminSrv.ListenAndServe(ctx, aAddr) }()
+	}
+
+	srv := &http.Server{
+		Addr:              listen,
+		Handler:           vg,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Fprintf(os.Stderr, "mcp-guard gateway listening on http://%s (%d upstreams)\n", listen, len(backends))
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		return nil
+	case err := <-errCh:
+		return err
+	}
 }
 
 func runApprove(args []string) error {

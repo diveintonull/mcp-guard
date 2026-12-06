@@ -19,6 +19,9 @@ const (
 	MethodNotificationsInitialized = "notifications/initialized"
 	MethodToolsList                = "tools/list"
 	MethodToolsCall                = "tools/call"
+	MethodResourcesRead            = "resources/read"
+	MethodPromptsGet               = "prompts/get"
+	MethodSamplingCreate           = "sampling/createMessage"
 )
 
 // Standard JSON-RPC 2.0 and mcp-guard security gateway error codes.
@@ -146,6 +149,56 @@ func DecodeMessage(data []byte) (*Message, error) {
 	return &msg, nil
 }
 
+// DecodeBatchOrSingle parses either a single JSON-RPC 2.0 object or a JSON-RPC 2.0 batch array.
+// Returns (messages, isBatch, error).
+func DecodeBatchOrSingle(data []byte) ([]*Message, bool, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, false, errors.New("empty json-rpc message")
+	}
+	if trimmed[0] == '[' {
+		var rawItems []json.RawMessage
+		if err := json.Unmarshal(trimmed, &rawItems); err != nil {
+			return nil, true, fmt.Errorf("decode json-rpc batch: %w", err)
+		}
+		if len(rawItems) == 0 {
+			return nil, true, errors.New("empty json-rpc batch array")
+		}
+		msgs := make([]*Message, 0, len(rawItems))
+		for i, item := range rawItems {
+			m, err := DecodeMessage(item)
+			if err != nil {
+				return nil, true, fmt.Errorf("batch item %d: %w", i, err)
+			}
+			msgs = append(msgs, m)
+		}
+		return msgs, true, nil
+	}
+	msg, err := DecodeMessage(trimmed)
+	if err != nil {
+		return nil, false, err
+	}
+	return []*Message{msg}, false, nil
+}
+
+// EncodeBatch serializes a slice of JSON-RPC 2.0 responses into a JSON array.
+func EncodeBatch(msgs []*Message) ([]byte, error) {
+	var buf bytes.Buffer
+	buf.WriteByte('[')
+	for i, m := range msgs {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		b, err := EncodeMessage(m)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(b)
+	}
+	buf.WriteByte(']')
+	return buf.Bytes(), nil
+}
+
 var encodeBufPool = sync.Pool{
 	New: func() any {
 		return bytes.NewBuffer(make([]byte, 0, 512))
@@ -228,6 +281,17 @@ type ToolCallParams struct {
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments,omitempty"`
 	Meta      json.RawMessage `json:"_meta,omitempty"`
+}
+
+// ResourceReadParams models the params payload of MCP resources/read.
+type ResourceReadParams struct {
+	URI string `json:"uri"`
+}
+
+// PromptGetParams models the params payload of MCP prompts/get.
+type PromptGetParams struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments,omitempty"`
 }
 
 // ToolCallResult models the result payload of MCP tools/call.

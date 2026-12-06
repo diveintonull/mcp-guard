@@ -3,7 +3,9 @@ package trace
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -18,9 +20,13 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const defaultBufferSize = 4096
+const (
+	defaultBufferSize = 4096
+	GenesisHash       = "0000000000000000000000000000000000000000000000000000000000000000"
+)
 
-// Record matches the unified JSONL execution trace contract shared with downstream analyzers.
+// Record matches the unified JSONL execution trace contract shared with downstream analyzers,
+// augmented with a tamper-evident SHA-256 hash chain (PrevHash -> EntryHash).
 type Record struct {
 	TraceID           string          `json:"trace_id"`
 	SpanID            string          `json:"span_id"`
@@ -34,6 +40,8 @@ type Record struct {
 	GatewayOverheadMs float64         `json:"gateway_overhead_ms"`
 	ResponseStatus    string          `json:"response_status"`
 	RedactedFields    []string        `json:"redacted_fields"`
+	PrevHash          string          `json:"prev_hash,omitempty"`
+	EntryHash         string          `json:"entry_hash,omitempty"`
 }
 
 // RecorderConfig configures the asynchronous JSONL + SQLite trace recorder.
@@ -41,6 +49,7 @@ type RecorderConfig struct {
 	Dir           string
 	BufferSize    int
 	DisableSQLite bool
+	OnRecord      func(Record)
 }
 
 type jsonlWriter struct {
@@ -54,6 +63,8 @@ type Recorder struct {
 	ch        chan Record
 	db        *sql.DB
 	files     map[string]*jsonlWriter
+	lastHash  map[string]string
+	onRecord  func(Record)
 	dropped   atomic.Int64
 	closed    atomic.Bool
 	closeMu   sync.RWMutex
@@ -89,10 +100,12 @@ func NewRecorder(cfg RecorderConfig) (*Recorder, error) {
 	}
 
 	r := &Recorder{
-		dir:   cfg.Dir,
-		ch:    make(chan Record, bufSize),
-		db:    db,
-		files: make(map[string]*jsonlWriter),
+		dir:      cfg.Dir,
+		ch:       make(chan Record, bufSize),
+		db:       db,
+		files:    make(map[string]*jsonlWriter),
+		lastHash: make(map[string]string),
+		onRecord: cfg.OnRecord,
 	}
 	r.wg.Add(1)
 	go r.worker()
@@ -117,7 +130,9 @@ func initTraceSchema(db *sql.DB) error {
 			policy_rule TEXT NOT NULL,
 			gateway_overhead_ms REAL NOT NULL,
 			response_status TEXT NOT NULL,
-			redacted_fields_json TEXT NOT NULL
+			redacted_fields_json TEXT NOT NULL,
+			prev_hash TEXT NOT NULL DEFAULT '',
+			entry_hash TEXT NOT NULL DEFAULT ''
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_trace_id ON trace_spans(trace_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_timestamp ON trace_spans(timestamp);`,
@@ -128,6 +143,9 @@ func initTraceSchema(db *sql.DB) error {
 			return fmt.Errorf("init trace schema (%s): %w", s, err)
 		}
 	}
+	// Backwards-compatible column migration for pre-existing traces.db files
+	_, _ = db.Exec(`ALTER TABLE trace_spans ADD COLUMN prev_hash TEXT NOT NULL DEFAULT '';`)
+	_, _ = db.Exec(`ALTER TABLE trace_spans ADD COLUMN entry_hash TEXT NOT NULL DEFAULT '';`)
 	return nil
 }
 
@@ -213,8 +231,18 @@ func (r *Recorder) worker() {
 }
 
 func (r *Recorder) writeBatch(batch []Record) {
-	for _, rec := range batch {
-		r.appendJSONL(rec)
+	for i := range batch {
+		prev := r.lastHash[batch[i].TraceID]
+		if prev == "" {
+			prev = GenesisHash
+		}
+		batch[i].PrevHash = prev
+		batch[i].EntryHash = ComputeEntryHash(prev, batch[i])
+		r.lastHash[batch[i].TraceID] = batch[i].EntryHash
+		r.appendJSONL(batch[i])
+		if r.onRecord != nil {
+			r.onRecord(batch[i])
+		}
 	}
 	for _, jw := range r.files {
 		_ = jw.buf.Flush()
@@ -229,8 +257,8 @@ func (r *Recorder) writeBatch(batch []Record) {
 	stmt, err := tx.Prepare(`INSERT INTO trace_spans (
 		trace_id, span_id, timestamp, server, tool, args_json,
 		session_taint, decision, policy_rule, gateway_overhead_ms,
-		response_status, redacted_fields_json
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		response_status, redacted_fields_json, prev_hash, entry_hash
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		_ = tx.Rollback()
 		return
@@ -250,10 +278,56 @@ func (r *Recorder) writeBatch(batch []Record) {
 			rec.GatewayOverheadMs,
 			rec.ResponseStatus,
 			string(rfJSON),
+			rec.PrevHash,
+			rec.EntryHash,
 		)
 	}
 	_ = stmt.Close()
 	_ = tx.Commit()
+}
+
+// ComputeEntryHash computes a deterministic SHA-256 hash linking prevHash to rec's audit fields.
+func ComputeEntryHash(prevHash string, rec Record) string {
+	rfJSON, _ := json.Marshal(rec.RedactedFields)
+	payload := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s",
+		prevHash,
+		rec.TraceID,
+		rec.SpanID,
+		rec.Timestamp,
+		rec.Server,
+		rec.Tool,
+		string(rec.Args),
+		rec.SessionTaint,
+		rec.Decision,
+		rec.PolicyRule,
+		rec.ResponseStatus,
+		string(rfJSON),
+	)
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:])
+}
+
+// VerifyChain validates the SHA-256 tamper-evident hash chain across an ordered slice of records.
+// Returns the number of verified links or an error identifying the first tampered/missing span.
+func VerifyChain(records []Record) (int, error) {
+	if len(records) == 0 {
+		return 0, nil
+	}
+	expectedPrev := GenesisHash
+	for i, rec := range records {
+		if rec.EntryHash == "" {
+			return i, fmt.Errorf("span %d (%s) missing entry_hash", i, rec.SpanID)
+		}
+		if rec.PrevHash != expectedPrev {
+			return i, fmt.Errorf("span %d (%s) broken prev_hash: got %q, want %q", i, rec.SpanID, rec.PrevHash, expectedPrev)
+		}
+		computed := ComputeEntryHash(rec.PrevHash, rec)
+		if rec.EntryHash != computed {
+			return i, fmt.Errorf("span %d (%s) tampered entry_hash: got %q, computed %q", i, rec.SpanID, rec.EntryHash, computed)
+		}
+		expectedPrev = rec.EntryHash
+	}
+	return len(records), nil
 }
 
 func (r *Recorder) appendJSONL(rec Record) {

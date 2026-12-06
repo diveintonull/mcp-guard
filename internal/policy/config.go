@@ -30,10 +30,31 @@ const (
 type PolicyConfig struct {
 	Version       string                 `yaml:"version"`
 	Defaults      DefaultsConfig         `yaml:"defaults"`
+	MCPGuards     MCPGuardsConfig        `yaml:"mcp_guards"`
 	Scopes        map[string]ScopePolicy `yaml:"scopes"`
 	Tools         map[string]ToolPolicy  `yaml:"tools"`
 	SequenceRules []SequenceRule         `yaml:"sequence_rules"`
 	Secrets       SecretsConfig          `yaml:"secrets"`
+}
+
+// MCPGuardsConfig controls security enforcement on non-tool MCP primitives
+// (resources/read, prompts/get, and server-initiated sampling/createMessage).
+type MCPGuardsConfig struct {
+	TaintOnResourceRead  *bool `yaml:"taint_on_resource_read"`
+	BlockPoisonedPrompts *bool `yaml:"block_poisoned_prompts"`
+	BlockServerSampling  *bool `yaml:"block_server_sampling"`
+}
+
+func (m MCPGuardsConfig) ShouldTaintOnResourceRead() bool {
+	return m.TaintOnResourceRead == nil || *m.TaintOnResourceRead
+}
+
+func (m MCPGuardsConfig) ShouldBlockPoisonedPrompts() bool {
+	return m.BlockPoisonedPrompts == nil || *m.BlockPoisonedPrompts
+}
+
+func (m MCPGuardsConfig) ShouldBlockServerSampling() bool {
+	return m.BlockServerSampling == nil || *m.BlockServerSampling
 }
 
 // ScopePolicy configures isolation behavior for a named transport-layer scope.

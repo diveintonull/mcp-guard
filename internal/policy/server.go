@@ -150,7 +150,7 @@ func (s *DecisionServer) handleSession(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		effCfg, err := NarrowPolicy(s.Engine.Config, ov)
+		effCfg, err := NarrowPolicy(s.Engine.ConfigSnapshot(), ov)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -264,9 +264,16 @@ func (s *DecisionServer) engineForSession(sessionID string) *Engine {
 	if !ok || cfg == nil {
 		return s.Engine
 	}
-	clone := *s.Engine
-	clone.Config = cfg
-	return &clone
+	eng := &Engine{
+		Config:                 cfg,
+		Taint:                  s.Engine.Taint,
+		Provenance:             s.Engine.Provenance,
+		Sequence:               s.Engine.Sequence,
+		Approver:               s.Engine.Approver,
+		SuspiciousResponseHook: s.Engine.SuspiciousResponseHook,
+	}
+	eng.ReloadConfig(cfg)
+	return eng
 }
 
 func decodeJSONBody(r io.Reader, dst any) error {

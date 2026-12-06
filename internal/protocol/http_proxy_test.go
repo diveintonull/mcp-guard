@@ -482,6 +482,48 @@ func TestHTTPProxyLocksSessionScopeHeader(t *testing.T) {
 	}
 }
 
+func TestHTTPProxyBatchJSONRPC(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		msg, _ := DecodeMessage(body)
+		resp, _ := NewResultResponse(msg.ID, map[string]any{"method": msg.Method})
+		b, _ := EncodeMessage(resp)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+	}))
+	defer upstream.Close()
+
+	proxy, err := NewHTTPProxy(HTTPProxyConfig{
+		ServerName:  "batch-srv",
+		UpstreamURL: upstream.URL,
+		Interceptor: &sseAwareInterceptor{blockCall: true},
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPProxy: %v", err)
+	}
+	gw := httptest.NewServer(proxy)
+	defer gw.Close()
+
+	sid := initHTTPSession(t, gw.URL, "")
+	batchPayload := `[
+		{"jsonrpc":"2.0","id":1,"method":"tools/list"},
+		{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ping"}}
+	]`
+	resp := postJSONWithSession(t, gw.URL, sid, "", batchPayload)
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("batch status = %d, want 200 (%s)", resp.StatusCode, string(b))
+	}
+	msgs, isBatch, err := DecodeBatchOrSingle(b)
+	if err != nil || !isBatch || len(msgs) != 2 {
+		t.Fatalf("expected 2-item batch response, got isBatch=%v len=%d err=%v raw=%s", isBatch, len(msgs), err, string(b))
+	}
+	if msgs[0].Error != nil || msgs[1].Error == nil || msgs[1].Error.Code != ErrCodePolicyDenied {
+		t.Fatalf("expected item 0 allowed and item 1 blocked, got %+v / %+v", msgs[0], msgs[1])
+	}
+}
+
 func extractFirstSSEData(t *testing.T, r io.Reader) []byte {
 	t.Helper()
 	br := bufio.NewReader(r)

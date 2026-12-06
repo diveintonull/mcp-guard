@@ -88,6 +88,11 @@ func ScanTool(tool protocol.Tool) []Finding {
 	return findings
 }
 
+// ScanText inspects arbitrary MCP text (such as prompts/get templates or resources) for poisoning patterns.
+func ScanText(subject, field, text string) []Finding {
+	return scanText(subject, field, text, false)
+}
+
 // HasBlockingFindings reports whether any finding is high or critical severity.
 func HasBlockingFindings(findings []Finding) bool {
 	for _, f := range findings {

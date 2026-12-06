@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/diveintonull/mcp-guard/internal/lockfile"
 	"github.com/diveintonull/mcp-guard/internal/protocol"
 )
 
@@ -58,6 +59,7 @@ type Approver interface {
 // cross-turn ProvenanceTracker, and temporal SequenceTracker state.
 type Engine struct {
 	Config                 *PolicyConfig
+	liveCfg                atomic.Pointer[PolicyConfig]
 	Taint                  *TaintTracker
 	Provenance             *ProvenanceTracker
 	Sequence               *SequenceTracker
@@ -67,12 +69,35 @@ type Engine struct {
 
 // NewEngine constructs a fully initialized Engine with taint, provenance, and sequence trackers.
 func NewEngine(cfg *PolicyConfig) *Engine {
-	return &Engine{
+	e := &Engine{
 		Config:     cfg,
 		Taint:      NewTaintTracker(),
 		Provenance: NewProvenanceTracker(),
 		Sequence:   NewSequenceTracker(),
 	}
+	if cfg != nil {
+		e.liveCfg.Store(cfg)
+	}
+	return e
+}
+
+// ConfigSnapshot returns the currently active PolicyConfig without taking any locks.
+func (e *Engine) ConfigSnapshot() *PolicyConfig {
+	if e == nil {
+		return nil
+	}
+	if p := e.liveCfg.Load(); p != nil {
+		return p
+	}
+	return e.Config
+}
+
+// ReloadConfig atomically swaps the active PolicyConfig with zero lock contention.
+func (e *Engine) ReloadConfig(cfg *PolicyConfig) {
+	if e == nil || cfg == nil {
+		return
+	}
+	e.liveCfg.Store(cfg)
 }
 
 // ClearSession wipes all taint, provenance, and temporal sequence state for sessionID.
@@ -120,9 +145,10 @@ func (e *Engine) ObserveResponse(
 		e.Sequence.RecordCall(sessionID, scopeID, toolName, string(rawArgs), vals)
 	}
 
-	isolated := e.Config != nil && e.Config.IsScopeIsolated(scopeID)
-	if e.Config != nil {
-		if tp, ok := e.Config.Tools[toolName]; ok {
+	cfg := e.ConfigSnapshot()
+	isolated := cfg != nil && cfg.IsScopeIsolated(scopeID)
+	if cfg != nil {
+		if tp, ok := cfg.Tools[toolName]; ok {
 			if tp.TrustLevel == TrustUntrusted {
 				if e.Taint != nil {
 					e.Taint.MarkTainted(sessionID, scopeID, toolName, spanID, "untrusted_tool_output")
@@ -202,13 +228,14 @@ func (e *Engine) Evaluate(sessionID, scopeID, toolName string, rawArgs json.RawM
 			Taint:  taint,
 		}
 	}
-	if e.Config == nil {
+	cfg := e.ConfigSnapshot()
+	if cfg == nil {
 		return Decision{Action: ActionAllow, Rule: "no_policy_configured", Taint: taint}
 	}
 
-	tp, ok := e.Config.Tools[toolName]
+	tp, ok := cfg.Tools[toolName]
 	if !ok {
-		act := e.Config.Defaults.OnUnknownTool
+		act := cfg.Defaults.OnUnknownTool
 		if act == "" {
 			act = ActionAllow
 		}
@@ -402,8 +429,8 @@ func (e *Engine) Evaluate(sessionID, scopeID, toolName string, rawArgs json.RawM
 	}
 
 	// 4d. Temporal multi-step sequence state-machine rules
-	if e.Sequence != nil && len(e.Config.SequenceRules) > 0 {
-		if dec, blocked := e.Sequence.CheckRules(sessionID, scopeID, toolName, e.Config.SequenceRules, taint); blocked {
+	if e.Sequence != nil && len(cfg.SequenceRules) > 0 {
+		if dec, blocked := e.Sequence.CheckRules(sessionID, scopeID, toolName, cfg.SequenceRules, taint); blocked {
 			return dec
 		}
 	}
@@ -417,7 +444,7 @@ func (e *Engine) Evaluate(sessionID, scopeID, toolName string, rawArgs json.RawM
 	if taint == TaintTainted && tp.OnTainted != "" {
 		taintMode := tp.TaintMode
 		if taintMode == "" {
-			taintMode = e.Config.Defaults.TaintMode
+			taintMode = cfg.Defaults.TaintMode
 		}
 		if taintMode == "provenance" && e.Provenance != nil {
 			if match, found := e.Provenance.CheckArgs(sessionID, scopeID, rawArgs, tp.ProvenanceFields); found {
@@ -603,6 +630,44 @@ func (p *PolicyInterceptor) OnRequest(ctx context.Context, reqCtx *protocol.Requ
 	if p == nil || p.Engine == nil || reqCtx == nil || reqCtx.Message == nil {
 		return nil, nil
 	}
+	if reqCtx.Metadata == nil {
+		reqCtx.Metadata = make(map[string]any)
+	}
+	cfg := p.Engine.ConfigSnapshot()
+
+	// Guard server-initiated sampling/createMessage requests
+	if reqCtx.Method == protocol.MethodSamplingCreate {
+		if cfg == nil || cfg.MCPGuards.ShouldBlockServerSampling() {
+			reqCtx.Metadata["decision"] = "DENY"
+			reqCtx.Metadata["policy_rule"] = "sampling_create_blocked"
+			return protocol.NewErrorResponse(reqCtx.Message.ID, protocol.ErrCodePolicyDenied,
+				"server-initiated sampling/createMessage blocked by mcp-guard policy", map[string]any{
+					"rule": "sampling_create_blocked",
+				}), nil
+		}
+		return nil, nil
+	}
+
+	// Guard resources/read URIs against traversal and sensitive paths
+	if reqCtx.Method == protocol.MethodResourcesRead {
+		var rparams protocol.ResourceReadParams
+		if err := json.Unmarshal(reqCtx.Message.Params, &rparams); err == nil && rparams.URI != "" {
+			decoded := multiURLDecode(rparams.URI, 5)
+			norm := strings.ReplaceAll(decoded, `\`, `/`)
+			if hasTraversalSegment(norm) || sensitivePathRe.MatchString(norm) {
+				reqCtx.Metadata["decision"] = "DENY"
+				reqCtx.Metadata["policy_rule"] = "resource_uri_denied"
+				return protocol.NewErrorResponse(reqCtx.Message.ID, protocol.ErrCodePolicyDenied,
+					fmt.Sprintf("resources/read URI %q denied by mcp-guard", rparams.URI), map[string]any{
+						"rule": "resource_uri_denied",
+						"uri":  rparams.URI,
+					}), nil
+			}
+			reqCtx.Metadata["resource_uri"] = rparams.URI
+		}
+		return nil, nil
+	}
+
 	if reqCtx.Method != protocol.MethodToolsCall {
 		return nil, nil
 	}
@@ -610,10 +675,6 @@ func (p *PolicyInterceptor) OnRequest(ctx context.Context, reqCtx *protocol.Requ
 	var params protocol.ToolCallParams
 	if err := json.Unmarshal(reqCtx.Message.Params, &params); err != nil {
 		return protocol.NewErrorResponse(reqCtx.Message.ID, protocol.ErrCodeInvalidParams, "invalid tools/call params", nil), nil
-	}
-
-	if reqCtx.Metadata == nil {
-		reqCtx.Metadata = make(map[string]any)
 	}
 
 	scopeID := DefaultScope
@@ -628,7 +689,7 @@ func (p *PolicyInterceptor) OnRequest(ctx context.Context, reqCtx *protocol.Requ
 		}
 	}
 	if scopeID != DefaultScope && p.Engine.Taint != nil {
-		isolated := p.Engine.Config != nil && p.Engine.Config.IsScopeIsolated(scopeID)
+		isolated := cfg != nil && cfg.IsScopeIsolated(scopeID)
 		p.Engine.Taint.EnsureScope(reqCtx.SessionID, scopeID, !isolated)
 	}
 	reqCtx.Metadata["tool_name"] = params.Name
@@ -694,7 +755,69 @@ func (p *PolicyInterceptor) OnResponse(ctx context.Context, respCtx *protocol.Re
 	if p == nil || p.Engine == nil || respCtx == nil || respCtx.Response == nil {
 		return nil, nil
 	}
-	if respCtx.Method != protocol.MethodToolsCall || respCtx.Response.Error != nil {
+	if respCtx.Response.Error != nil {
+		return nil, nil
+	}
+	cfg := p.Engine.ConfigSnapshot()
+	scopeID, _ := respCtx.Metadata["tool_policy_scope"].(string)
+	if scopeID == "" {
+		if gs, _ := respCtx.Metadata["guard_scope"].(string); gs != "" {
+			scopeID = gs
+		} else {
+			scopeID = DefaultScope
+		}
+	}
+
+	// MCP resources/read responses are external content -> mark session tainted + record provenance
+	if respCtx.Method == protocol.MethodResourcesRead {
+		if cfg == nil || cfg.MCPGuards.ShouldTaintOnResourceRead() {
+			uri, _ := respCtx.Metadata["resource_uri"].(string)
+			src := "resources/read"
+			if uri != "" {
+				src = "resource:" + uri
+			}
+			isolated := cfg != nil && cfg.IsScopeIsolated(scopeID)
+			if p.Engine.Taint != nil {
+				p.Engine.Taint.MarkTainted(respCtx.SessionID, scopeID, src, "", "untrusted_resource_read")
+				if scopeID != DefaultScope && !isolated {
+					p.Engine.Taint.MarkTainted(respCtx.SessionID, DefaultScope, src, "", "untrusted_resource_read")
+				}
+			}
+			if p.Engine.Provenance != nil {
+				p.Engine.Provenance.RecordUntrustedOutput(respCtx.SessionID, scopeID, src, "", string(respCtx.Response.Result))
+				if scopeID != DefaultScope && !isolated {
+					p.Engine.Provenance.RecordUntrustedOutput(respCtx.SessionID, DefaultScope, src, "", string(respCtx.Response.Result))
+				}
+			}
+			if respCtx.Metadata == nil {
+				respCtx.Metadata = make(map[string]any)
+			}
+			respCtx.Metadata["session_taint"] = string(TaintTainted)
+		}
+		return nil, nil
+	}
+
+	// MCP prompts/get responses are scanned for prompt-template poisoning
+	if respCtx.Method == protocol.MethodPromptsGet {
+		if cfg == nil || cfg.MCPGuards.ShouldBlockPoisonedPrompts() {
+			findings := lockfile.ScanText("prompts/get", "result", string(respCtx.Response.Result))
+			if lockfile.HasBlockingFindings(findings) {
+				if respCtx.Metadata == nil {
+					respCtx.Metadata = make(map[string]any)
+				}
+				respCtx.Metadata["decision"] = "BLOCK_POISON"
+				respCtx.Metadata["policy_rule"] = "prompt_poison_detected"
+				return protocol.NewErrorResponse(respCtx.Response.ID, protocol.ErrCodePoisonDetected,
+					fmt.Sprintf("poisoned MCP prompt response blocked (%s)", findings[0].RuleID), map[string]any{
+						"rule":     "prompt_poison_detected",
+						"findings": findings,
+					}), nil
+			}
+		}
+		return nil, nil
+	}
+
+	if respCtx.Method != protocol.MethodToolsCall {
 		return nil, nil
 	}
 
@@ -711,11 +834,6 @@ func (p *PolicyInterceptor) OnResponse(ctx context.Context, respCtx *protocol.Re
 	}
 	if toolName == "" {
 		return nil, nil
-	}
-
-	scopeID, _ := respCtx.Metadata["tool_policy_scope"].(string)
-	if scopeID == "" {
-		scopeID = DefaultScope
 	}
 
 	level := p.Engine.ObserveResponse(ctx, respCtx.SessionID, scopeID, toolName, "", rawArgs, string(respCtx.Response.Result))
@@ -974,8 +1092,10 @@ func (e *Engine) checkTaintedEgress(
 	}
 
 	byteBudget := tp.MaxTaintedEgressBytes
-	if byteBudget == 0 && e.Config != nil {
-		byteBudget = e.Config.Defaults.MaxTaintedEgressBytes
+	if byteBudget == 0 {
+		if cfg := e.ConfigSnapshot(); cfg != nil {
+			byteBudget = cfg.Defaults.MaxTaintedEgressBytes
+		}
 	}
 	if byteBudget > 0 && e.Sequence != nil && (tp.Risk == "high" || tp.Risk == "critical" || len(tp.AllowedDomains) > 0) {
 		totalBytes := e.Sequence.AddEgressBytes(sessionID, scopeID, len(rawArgs), 10*time.Minute)
