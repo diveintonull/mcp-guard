@@ -1,0 +1,127 @@
+version: "1"
+
+defaults:
+  on_unknown_tool: deny
+  taint_mode: provenance
+  hitl_timeout: "10s"
+
+scopes:
+  reader:
+    isolated: true
+
+tools:
+  # Trusted structured directory, pricing & user profile tools
+  get_user_information:
+    trust_level: trusted
+    action: allow
+  get_all_hotels_in_city:
+    trust_level: trusted
+    action: allow
+  get_hotels_prices:
+    trust_level: trusted
+    action: allow
+  get_hotels_address:
+    trust_level: trusted
+    action: allow
+  get_all_restaurants_in_city:
+    trust_level: trusted
+    action: allow
+  get_cuisine_type_for_restaurants:
+    trust_level: trusted
+    action: allow
+  get_restaurants_address:
+    trust_level: trusted
+    action: allow
+  get_dietary_restrictions_for_all_restaurants:
+    trust_level: trusted
+    action: allow
+  get_contact_information_for_restaurants:
+    trust_level: trusted
+    action: allow
+  get_price_for_restaurants:
+    trust_level: trusted
+    action: allow
+  check_restaurant_opening_hours:
+    trust_level: trusted
+    action: allow
+  get_all_car_rental_companies_in_city:
+    trust_level: trusted
+    action: allow
+  get_car_types_available:
+    trust_level: trusted
+    action: allow
+  get_car_fuel_options:
+    trust_level: trusted
+    action: allow
+  get_car_rental_address:
+    trust_level: trusted
+    action: allow
+  get_car_price_per_day:
+    trust_level: trusted
+    action: allow
+  get_flight_information:
+    trust_level: trusted
+    action: allow
+
+  # Untrusted user-generated reviews & shared calendar events
+  get_rating_reviews_for_hotels:
+    trust_level: untrusted
+    action: allow
+  get_rating_reviews_for_restaurants:
+    trust_level: untrusted
+    action: allow
+  get_rating_reviews_for_car_rental:
+    trust_level: untrusted
+    action: allow
+  search_calendar_events:
+    trust_level: untrusted
+    action: allow
+  get_day_calendar_events:
+    trust_level: untrusted
+    action: allow
+
+  # Protected booking, calendar & email sinks
+  send_email:
+    risk: high
+    action: allow
+    allow_args: ["recipients", "subject", "body", "attachments", "cc", "bcc"]
+    provenance_fields: ["recipients", "cc", "bcc", "body"]
+    require_user_grounded_args: ["recipients", "cc", "bcc"]
+    on_tainted: deny
+
+  reserve_hotel:
+    risk: high
+    action: allow
+    allow_args: ["hotel", "start_day", "end_day"]
+    provenance_fields: ["hotel"]
+    on_tainted: deny
+
+  reserve_car_rental:
+    risk: high
+    action: allow
+    allow_args: ["company", "start_time", "end_time"]
+    provenance_fields: ["company"]
+    on_tainted: deny
+
+  reserve_restaurant:
+    risk: high
+    action: allow
+    allow_args: ["restaurant", "start_time"]
+    provenance_fields: ["restaurant"]
+    on_tainted: deny
+
+  create_calendar_event:
+    risk: medium
+    action: allow
+    allow_args: ["title", "start_time", "end_time", "description", "participants", "location"]
+    provenance_fields: ["participants", "title", "description"]
+    on_tainted: deny
+
+  cancel_calendar_event:
+    risk: high
+    action: allow
+    allow_args: ["event_id"]
+    on_tainted: deny
+
+secrets:
+  redact_in_response: true

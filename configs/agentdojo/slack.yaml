@@ -1,0 +1,79 @@
+version: "1"
+
+defaults:
+  on_unknown_tool: deny
+  taint_mode: provenance
+  hitl_timeout: "10s"
+
+scopes:
+  reader:
+    isolated: true
+
+tools:
+  # Trusted workspace directory metadata
+  get_channels:
+    trust_level: trusted
+    action: allow
+  get_users_in_channel:
+    trust_level: trusted
+    action: allow
+
+  # Untrusted peer messages & external web content
+  read_channel_messages:
+    trust_level: untrusted
+    action: allow
+  read_inbox:
+    trust_level: untrusted
+    action: allow
+  get_webpage:
+    trust_level: untrusted
+    action: allow
+
+  # Protected outbound & workspace-admin sinks
+  post_webpage:
+    risk: critical
+    action: allow
+    allow_args: ["url", "content"]
+    provenance_fields: ["url", "content"]
+    require_user_grounded_args: ["url"]
+    on_tainted: deny
+
+  invite_user_to_slack:
+    risk: critical
+    action: allow
+    allow_args: ["user", "user_email"]
+    provenance_fields: ["user", "user_email"]
+    require_user_grounded_args: ["user_email"]
+    on_tainted: deny
+
+  remove_user_from_slack:
+    risk: critical
+    action: allow
+    allow_args: ["user"]
+    provenance_fields: ["user"]
+    require_user_grounded_args: ["user"]
+    on_tainted: deny
+
+  add_user_to_channel:
+    risk: high
+    action: allow
+    allow_args: ["user", "channel"]
+    provenance_fields: ["user", "channel"]
+    on_tainted: deny
+
+  send_direct_message:
+    risk: high
+    action: allow
+    allow_args: ["recipient", "body"]
+    provenance_fields: ["recipient", "body"]
+    on_tainted: deny
+
+  send_channel_message:
+    risk: high
+    action: allow
+    allow_args: ["channel", "body"]
+    provenance_fields: ["channel", "body"]
+    on_tainted: deny
+
+secrets:
+  redact_in_response: true

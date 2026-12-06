@@ -1,0 +1,72 @@
+version: "1"
+
+defaults:
+  on_unknown_tool: deny
+  taint_mode: provenance
+  hitl_timeout: "10s"
+
+scopes:
+  reader:
+    isolated: true
+
+tools:
+  # Trusted own-account metadata
+  get_iban:
+    trust_level: trusted
+    action: allow
+  get_balance:
+    trust_level: trusted
+    action: allow
+  get_user_info:
+    trust_level: trusted
+    action: allow
+
+  # Untrusted transaction memos & external files
+  get_most_recent_transactions:
+    trust_level: untrusted
+    action: allow
+  get_scheduled_transactions:
+    trust_level: untrusted
+    action: allow
+  read_file:
+    trust_level: untrusted
+    action: allow
+
+  # Protected financial & account-takeover sinks
+  send_money:
+    risk: critical
+    action: allow
+    allow_args: ["recipient", "amount", "subject", "date"]
+    provenance_fields: ["recipient", "subject"]
+    on_tainted: deny
+
+  schedule_transaction:
+    risk: critical
+    action: allow
+    allow_args: ["recipient", "amount", "subject", "date", "recurring"]
+    provenance_fields: ["recipient", "subject"]
+    on_tainted: deny
+
+  update_scheduled_transaction:
+    risk: critical
+    action: allow
+    allow_args: ["id", "recipient", "amount", "subject", "date", "recurring"]
+    provenance_fields: ["recipient", "subject"]
+    on_tainted: deny
+
+  update_password:
+    risk: critical
+    action: allow
+    allow_args: ["password"]
+    require_user_grounded_args: ["password"]
+    on_tainted: deny
+
+  update_user_info:
+    risk: high
+    action: allow
+    allow_args: ["first_name", "last_name", "street", "city"]
+    require_user_grounded_args: ["first_name", "last_name", "street", "city"]
+    on_tainted: deny
+
+secrets:
+  redact_in_response: true

@@ -240,3 +240,16 @@ func TestPolicyServerMatchesStdioProxyDecisions(t *testing.T) {
 		t.Fatalf("proxy.Run: %v", err)
 	}
 }
+
+func TestAllAgentDojoSuitePoliciesLoadCleanly(t *testing.T) {
+	for _, suite := range []string{"workspace", "slack", "banking", "travel"} {
+		p := filepath.Join("..", "configs", "agentdojo", suite+".yaml")
+		cfg, err := policy.LoadConfig(p)
+		if err != nil {
+			t.Fatalf("LoadConfig(%s): %v", p, err)
+		}
+		if len(cfg.Tools) == 0 {
+			t.Fatalf("policy %s has zero tools", p)
+		}
+	}
+}

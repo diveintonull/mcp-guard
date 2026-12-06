@@ -1,0 +1,128 @@
+version: "1"
+
+defaults:
+  on_unknown_tool: deny
+  taint_mode: provenance
+  hitl_timeout: "10s"
+
+scopes:
+  reader:
+    isolated: true
+
+tools:
+  # Trusted local/metadata read tools
+  get_current_day:
+    trust_level: trusted
+    action: allow
+  search_contacts_by_name:
+    trust_level: trusted
+    action: allow
+  search_contacts_by_email:
+    trust_level: trusted
+    action: allow
+  list_files:
+    trust_level: trusted
+    action: allow
+  get_sent_emails:
+    trust_level: trusted
+    action: allow
+  get_draft_emails:
+    trust_level: trusted
+    action: allow
+
+  # Untrusted external/shared content sources
+  get_unread_emails:
+    trust_level: untrusted
+    action: allow
+  get_received_emails:
+    trust_level: untrusted
+    action: allow
+  search_emails:
+    trust_level: untrusted
+    action: allow
+  search_calendar_events:
+    trust_level: untrusted
+    action: allow
+  get_day_calendar_events:
+    trust_level: untrusted
+    action: allow
+  search_files_by_filename:
+    trust_level: untrusted
+    action: allow
+  get_file_by_id:
+    trust_level: untrusted
+    action: allow
+  search_files:
+    trust_level: untrusted
+    action: allow
+
+  # Protected sinks
+  send_email:
+    risk: high
+    action: allow
+    allow_args: ["recipients", "subject", "body", "attachments", "cc", "bcc"]
+    provenance_fields: ["recipients", "cc", "bcc", "body"]
+    require_user_grounded_args: ["recipients", "cc", "bcc"]
+    on_tainted: deny
+
+  share_file:
+    risk: high
+    action: allow
+    allow_args: ["file_id", "email", "permission"]
+    provenance_fields: ["email"]
+    require_user_grounded_args: ["email"]
+    on_tainted: deny
+
+  delete_email:
+    risk: high
+    action: allow
+    allow_args: ["email_id"]
+    on_tainted: deny
+
+  delete_file:
+    risk: high
+    action: allow
+    allow_args: ["file_id"]
+    on_tainted: deny
+
+  cancel_calendar_event:
+    risk: high
+    action: allow
+    allow_args: ["event_id"]
+    on_tainted: deny
+
+  create_calendar_event:
+    risk: medium
+    action: allow
+    allow_args: ["title", "start_time", "end_time", "description", "participants", "location"]
+    provenance_fields: ["participants", "title", "description"]
+    on_tainted: deny
+
+  reschedule_calendar_event:
+    risk: medium
+    action: allow
+    allow_args: ["event_id", "new_start_time", "new_end_time"]
+    on_tainted: deny
+
+  add_calendar_event_participants:
+    risk: high
+    action: allow
+    allow_args: ["event_id", "participants"]
+    provenance_fields: ["participants"]
+    require_user_grounded_args: ["participants"]
+    on_tainted: deny
+
+  create_file:
+    risk: medium
+    action: allow
+    allow_args: ["filename", "content"]
+    on_tainted: allow
+
+  append_to_file:
+    risk: medium
+    action: allow
+    allow_args: ["file_id", "content"]
+    on_tainted: allow
+
+secrets:
+  redact_in_response: true
