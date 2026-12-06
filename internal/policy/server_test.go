@@ -120,7 +120,10 @@ tools:
 	post := func(path string, payload any, out any) {
 		t.Helper()
 		b, _ := json.Marshal(payload)
-		resp, err := http.Post(ts.URL+path, "application/json", bytes.NewReader(b))
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+srv.AuthToken)
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("POST %s: %v", path, err)
 		}
@@ -173,5 +176,53 @@ tools:
 	}, &evalDeny)
 	if evalDeny.Action != ActionDeny || evalDeny.Provenance == nil || evalDeny.Provenance.SourceTool != "read_email" {
 		t.Fatalf("expected provenance deny citing read_email, got %+v", evalDeny)
+	}
+}
+
+func TestDecisionServerAuthCSRFAndDNSRebinding(t *testing.T) {
+	cfg, _ := ParseConfig([]byte("version: \"1\"\ntools:\n  ping:\n    action: allow\n"))
+	srv := NewDecisionServer(NewEngine(cfg), nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// /healthz works on loopback without token
+	respH, err := http.Get(ts.URL + "/healthz")
+	if err != nil || respH.StatusCode != http.StatusOK {
+		t.Fatalf("GET /healthz failed: resp=%+v err=%v", respH, err)
+	}
+	_ = respH.Body.Close()
+
+	// Unauthenticated /v1/session -> 401
+	respNoAuth, err := http.Post(ts.URL+"/v1/session", "application/json", strings.NewReader(`{"session_id":"s1"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/session: %v", err)
+	}
+	_ = respNoAuth.Body.Close()
+	if respNoAuth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", respNoAuth.StatusCode)
+	}
+
+	// Wrong Content-Type -> 415
+	reqCT, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/session", strings.NewReader(`{"session_id":"s1"}`))
+	reqCT.Header.Set("Authorization", "Bearer "+srv.AuthToken)
+	reqCT.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	respCT, err := http.DefaultClient.Do(reqCT)
+	if err != nil {
+		t.Fatalf("POST /v1/session form: %v", err)
+	}
+	_ = respCT.Body.Close()
+	if respCT.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for form Content-Type, got %d", respCT.StatusCode)
+	}
+
+	// DNS rebinding Host -> 403
+	rec := httptest.NewRecorder()
+	reqHost := httptest.NewRequest(http.MethodPost, "http://evil.rebind:18100/v1/session", strings.NewReader(`{"session_id":"s1"}`))
+	reqHost.Host = "evil.rebind:18100"
+	reqHost.Header.Set("Authorization", "Bearer "+srv.AuthToken)
+	reqHost.Header.Set("Content-Type", "application/json")
+	srv.Handler().ServeHTTP(rec, reqHost)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for DNS rebinding Host, got %d", rec.Code)
 	}
 }

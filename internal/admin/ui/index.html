@@ -11,9 +11,10 @@
   }
   * { box-sizing: border-box; }
   body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
-  header { display: flex; justify-content: space-between; align-items: center; padding: 14px 24px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 14px 24px; border-bottom: 1px solid var(--border); background: var(--panel); flex-wrap: wrap; }
   header h1 { margin: 0; font-size: 18px; letter-spacing: 0.3px; }
-  header .links a { color: var(--accent); text-decoration: none; margin-left: 16px; font-size: 13px; }
+  header .links { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+  input[type="password"] { background: #0d1117; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; font-size: 12px; width: 240px; }
   main { max-width: 1320px; margin: 0 auto; padding: 20px 24px; }
   .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 20px; }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
@@ -41,9 +42,10 @@
 <header>
   <h1>mcp-guard · Runtime Security Console</h1>
   <div class="links">
-    <span id="status" style="font-size:12px;color:#3fb950;">● SSE Live</span>
-    <a href="/metrics" target="_blank">/metrics (Prometheus)</a>
-    <a href="/api/stats" target="_blank">/api/stats</a>
+    <span id="status" style="font-size:12px;color:#d29922;">● Auth Required</span>
+    <input id="token-input" type="password" placeholder="Paste Admin Bearer Token" />
+    <button onclick="connectWithToken()">Connect</button>
+    <button onclick="reloadPolicy()">Reload Policy</button>
   </div>
 </header>
 <main>
@@ -58,7 +60,7 @@
 
   <div class="section">
     <div class="section-head"><span>Pending HITL Approvals</span><button onclick="refreshHITL()">Refresh</button></div>
-    <div id="hitl-body" class="empty">No pending approvals.</div>
+    <div id="hitl-body" class="empty">Enter the startup Bearer token to view approvals.</div>
   </div>
 
   <div class="section">
@@ -73,6 +75,19 @@
 </main>
 <script>
 const rows = [];
+let streamAbort = null;
+function getToken(){ return sessionStorage.getItem('mcp_guard_admin_token') || ''; }
+function authHeaders(extra){
+  const h = Object.assign({}, extra || {});
+  const t = getToken();
+  if(t) h['Authorization'] = 'Bearer ' + t;
+  return h;
+}
+function setStatus(text, color){
+  const el = document.getElementById('status');
+  el.textContent = text;
+  el.style.color = color;
+}
 function esc(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function decisionBadge(d){
   if(d==='ALLOW'||d==='HITL_APPROVED') return `<span class="badge b-allow">${esc(d)}</span>`;
@@ -95,7 +110,11 @@ function renderEvents(){
   </tr>`).join('');
 }
 async function refreshStats(){
-  const s = await fetch('/api/stats').then(r=>r.json());
+  if(!getToken()) return;
+  const r = await fetch('/api/stats', {headers: authHeaders()});
+  if(r.status === 401){ setStatus('● Unauthorized', '#f85149'); return; }
+  if(!r.ok) return;
+  const s = await r.json();
   document.getElementById('k-total').textContent = s.total_calls;
   document.getElementById('k-blocked').textContent = s.blocked_calls;
   document.getElementById('k-tainted').textContent = s.tainted_spans;
@@ -108,7 +127,11 @@ async function refreshStats(){
   }
 }
 async function refreshHITL(){
-  const list = await fetch('/api/hitl').then(r=>r.json());
+  if(!getToken()) return;
+  const r = await fetch('/api/hitl', {headers: authHeaders()});
+  if(r.status === 401){ setStatus('● Unauthorized', '#f85149'); return; }
+  if(!r.ok) return;
+  const list = await r.json();
   const box = document.getElementById('hitl-body');
   if(!list || list.length === 0){ box.innerHTML = '<div class="empty">No pending approvals.</div>'; return; }
   box.innerHTML = `<table><thead><tr><th>ID</th><th>Server / Tool</th><th>Rule</th><th>Args</th><th>Action</th></tr></thead><tbody>` +
@@ -125,24 +148,66 @@ async function refreshHITL(){
 }
 async function decide(id, approved){
   await fetch('/api/hitl/' + encodeURIComponent(id), {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
+    method: 'POST',
+    headers: authHeaders({'Content-Type': 'application/json'}),
     body: JSON.stringify({approved, by: 'web-console', comment: approved ? 'approved in UI' : 'denied in UI'})
   });
   refreshHITL(); refreshStats();
 }
-refreshStats(); refreshHITL();
-setInterval(()=>{refreshStats(); refreshHITL();}, 3000);
-const es = new EventSource('/api/events');
-es.onmessage = ev => {
+async function reloadPolicy(){
+  if(!getToken()) return;
+  await fetch('/api/reload', {
+    method: 'POST',
+    headers: authHeaders({'Content-Type': 'application/json'}),
+    body: '{}'
+  });
+  refreshStats();
+}
+async function startSSE(){
+  if(streamAbort){ streamAbort.abort(); streamAbort = null; }
+  if(!getToken()) return;
+  streamAbort = new AbortController();
   try {
-    const rec = JSON.parse(ev.data);
-    rows.unshift(rec);
-    if(rows.length > 200) rows.pop();
-    renderEvents();
-    refreshStats();
-  } catch(e){}
-};
-es.onerror = () => { document.getElementById('status').textContent = '● Reconnecting...'; };
+    const resp = await fetch('/api/events', {headers: authHeaders(), signal: streamAbort.signal});
+    if(resp.status === 401){ setStatus('● Unauthorized', '#f85149'); return; }
+    if(!resp.ok || !resp.body){ setStatus('● Stream Error', '#f85149'); return; }
+    setStatus('● SSE Live', '#3fb950');
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while(true){
+      const {value, done} = await reader.read();
+      if(done) break;
+      buf += decoder.decode(value, {stream: true});
+      const chunks = buf.split('\n\n');
+      buf = chunks.pop() || '';
+      for(const chunk of chunks){
+        const line = chunk.split('\n').find(l => l.startsWith('data: '));
+        if(!line) continue;
+        try {
+          const rec = JSON.parse(line.slice(6));
+          rows.unshift(rec);
+          if(rows.length > 200) rows.pop();
+          renderEvents();
+          refreshStats();
+        } catch(e){}
+      }
+    }
+  } catch(e){
+    if(e.name !== 'AbortError') setStatus('● Disconnected', '#d29922');
+  }
+}
+function connectWithToken(){
+  const val = document.getElementById('token-input').value.trim();
+  if(!val) return;
+  sessionStorage.setItem('mcp_guard_admin_token', val);
+  refreshStats(); refreshHITL(); startSSE();
+}
+if(getToken()){
+  document.getElementById('token-input').value = getToken();
+  refreshStats(); refreshHITL(); startSSE();
+}
+setInterval(()=>{refreshStats(); refreshHITL();}, 3000);
 </script>
 </body>
 </html>

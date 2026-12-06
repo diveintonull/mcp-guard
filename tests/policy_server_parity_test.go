@@ -106,10 +106,23 @@ func TestPolicyServerMatchesStdioProxyDecisions(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
+	postAuth := func(path string, body []byte) (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodPost, ts.URL+path, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+srv.AuthToken)
+		return http.DefaultClient.Do(req)
+	}
+
 	initPayload, _ := json.Marshal(policy.SessionInitRequest{SessionID: "parity-sess"})
-	respInit, err := http.Post(ts.URL+"/v1/session", "application/json", bytes.NewReader(initPayload))
+	respInit, err := postAuth("/v1/session", initPayload)
 	if err != nil {
 		t.Fatalf("policy-server init: %v", err)
+	}
+	if respInit.StatusCode != http.StatusOK {
+		t.Fatalf("policy-server init status=%d", respInit.StatusCode)
 	}
 	_ = respInit.Body.Close()
 
@@ -125,7 +138,7 @@ func TestPolicyServerMatchesStdioProxyDecisions(t *testing.T) {
 			Tool:      step.tool,
 			Args:      json.RawMessage(step.args),
 		})
-		r, err := http.Post(ts.URL+"/v1/evaluate", "application/json", bytes.NewReader(evalBody))
+		r, err := postAuth("/v1/evaluate", evalBody)
 		if err != nil {
 			t.Fatalf("policy-server evaluate step %d: %v", i, err)
 		}
@@ -149,7 +162,7 @@ func TestPolicyServerMatchesStdioProxyDecisions(t *testing.T) {
 				Args:         json.RawMessage(step.args),
 				ResponseText: respText,
 			})
-			obsR, err := http.Post(ts.URL+"/v1/observe", "application/json", bytes.NewReader(obsBody))
+			obsR, err := postAuth("/v1/observe", obsBody)
 			if err != nil {
 				t.Fatalf("policy-server observe step %d: %v", i, err)
 			}

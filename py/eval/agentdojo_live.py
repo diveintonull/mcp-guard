@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import secrets
 import socket
 import subprocess
 import time
@@ -141,12 +143,14 @@ class PolicyServerProcess:
         binary: Path = DEFAULT_BINARY,
         taint_mode: str = "binary",
         listen_port: int | None = None,
+        auth_token: str | None = None,
     ) -> None:
         self.policy_path = Path(policy_path)
         self.binary = Path(binary)
         self.taint_mode = taint_mode
         self.port = listen_port or _free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
+        self.auth_token = auth_token or secrets.token_hex(32)
         self._proc: subprocess.Popen[str] | None = None
         self._client: httpx.Client | None = None
 
@@ -166,13 +170,20 @@ class PolicyServerProcess:
         if self.taint_mode:
             cmd.extend(["--taint-mode", self.taint_mode])
 
+        env = os.environ.copy()
+        env["MCP_GUARD_POLICY_TOKEN"] = self.auth_token
         self._proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=env,
         )
-        self._client = httpx.Client(base_url=self.base_url, timeout=15.0)
+        self._client = httpx.Client(
+            base_url=self.base_url,
+            timeout=15.0,
+            headers={"Authorization": f"Bearer {self.auth_token}"},
+        )
 
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:

@@ -94,6 +94,7 @@ func runProxy(args []string) error {
 	lockPath := fs.String("lock", "", "path to mcp-lock.json")
 	policyPath := fs.String("policy", "", "path to YAML policy file")
 	hitlAddr := fs.String("hitl-addr", "", "optional HTTP listen address for HITL approval queue (e.g. 127.0.0.1:18090)")
+	hitlToken := fs.String("hitl-token", "", "bearer token for --hitl-addr (defaults to MCP_GUARD_HITL_TOKEN or random 256-bit token)")
 	hitlWebhook := fs.String("hitl-webhook", "", "optional webhook URL for HITL notifications")
 	classifierURL := fs.String("classifier-url", "", "optional prompt-injection classifier HTTP base URL")
 	traceDir := fs.String("trace-dir", "traces", "directory for JSONL/SQLite traces (empty to disable)")
@@ -102,6 +103,7 @@ func runProxy(args []string) error {
 	upstreamURL := fs.String("upstream", "", "upstream MCP HTTP URL (http mode)")
 	scope := fs.String("scope", "", "transport-layer policy scope for stdio mode (must be declared in policy scopes to isolate)")
 	adminAddr := fs.String("admin-addr", "", "optional HTTP listen address for embedded Web Security Console & Prometheus /metrics")
+	adminToken := fs.String("admin-token", "", "bearer token for --admin-addr (defaults to MCP_GUARD_ADMIN_TOKEN or random 256-bit token)")
 	enableSandbox := fs.Bool("sandbox", false, "wrap local stdio upstream server in Linux bubblewrap (bwrap) OS sandbox")
 	sandboxRW := fs.String("sandbox-rw", "", "comma-separated read-write paths exposed inside --sandbox")
 	sandboxDenyNet := fs.Bool("sandbox-deny-net", true, "deny network access inside --sandbox (--unshare-net)")
@@ -137,7 +139,18 @@ func runProxy(args []string) error {
 	var onRecord func(trace.Record)
 	if *adminAddr != "" {
 		adminSrv = admin.NewServer(nil)
+		if tok := resolveToken(*adminToken, "MCP_GUARD_ADMIN_TOKEN"); tok != "" {
+			adminSrv.AuthToken = tok
+		}
+		fmt.Fprintf(os.Stderr, "[mcp-guard] admin console listening on http://%s (Authorization: Bearer %s)\n", *adminAddr, adminSrv.AuthToken)
 		onRecord = adminSrv.Publish
+	}
+
+	if polCfg != nil {
+		if groundedTools := polCfg.ToolsRequiringUserPrompt(); len(groundedTools) > 0 {
+			logger.Warn("policy configures require_user_grounded_args in MCP proxy mode without a user_prompt channel; affected tools will fail closed unless grounded by trust_level: trusted tools (use policy-server /v1/session for prompt grounding)",
+				"tools", groundedTools)
+		}
 	}
 
 	var rec *trace.Recorder
@@ -167,6 +180,9 @@ func runProxy(args []string) error {
 			whURL = polCfg.Defaults.HITLWebhookURL
 		}
 		approver := policy.NewQueueApprover(polCfg.Defaults.HITLTimeoutDuration, whURL)
+		if tok := resolveToken(*hitlToken, "MCP_GUARD_HITL_TOKEN"); tok != "" {
+			approver.AuthToken = tok
+		}
 		approver.OnPending = func(req policy.ApprovalRequest) {
 			fmt.Fprintf(os.Stderr, "[HITL PENDING] id=%s tool=%s rule=%s (approve via: mcp-guard approve %s --allow)\n",
 				req.ID, req.Tool, req.Rule, req.ID)
@@ -176,6 +192,7 @@ func runProxy(args []string) error {
 		}
 		if *hitlAddr != "" {
 			addr := *hitlAddr
+			fmt.Fprintf(os.Stderr, "[mcp-guard] HITL approval API listening on http://%s (Authorization: Bearer %s)\n", addr, approver.AuthToken)
 			go func() {
 				if err := approver.StartServer(ctx, addr); err != nil {
 					logger.Warn("hitl server stopped", "error", err)
@@ -552,6 +569,7 @@ func runGateway(args []string) error {
 	configPath := fs.String("config", "", "path to gateway YAML config (required)")
 	listenOverride := fs.String("listen", "", "override listen address from gateway config")
 	adminAddr := fs.String("admin-addr", "", "optional HTTP address for embedded Web Security Console & Prometheus /metrics")
+	adminToken := fs.String("admin-token", "", "bearer token for --admin-addr (defaults to MCP_GUARD_ADMIN_TOKEN or random 256-bit token)")
 	traceDir := fs.String("trace-dir", "traces", "directory for JSONL/SQLite traces (empty to disable)")
 	watchInterval := fs.Duration("watch-policy", 2*time.Second, "poll interval for automatic policy hot reload (0 to disable)")
 	if err := fs.Parse(args); err != nil {
@@ -595,7 +613,16 @@ func runGateway(args []string) error {
 	var onRecord func(trace.Record)
 	if *adminAddr != "" {
 		adminSrv = admin.NewServer(approver)
+		if tok := resolveToken(*adminToken, "MCP_GUARD_ADMIN_TOKEN"); tok != "" {
+			adminSrv.AuthToken = tok
+		}
+		fmt.Fprintf(os.Stderr, "[mcp-guard] admin console listening on http://%s (Authorization: Bearer %s)\n", *adminAddr, adminSrv.AuthToken)
 		onRecord = adminSrv.Publish
+	}
+	if polCfg != nil {
+		if groundedTools := polCfg.ToolsRequiringUserPrompt(); len(groundedTools) > 0 {
+			fmt.Fprintf(os.Stderr, "[mcp-guard] WARNING: policy configures require_user_grounded_args for %v; MCP gateway does not receive user prompts, so these rules fail closed unless values come from trust_level: trusted tools\n", groundedTools)
+		}
 	}
 
 	var rec *trace.Recorder
@@ -704,6 +731,7 @@ func runGateway(args []string) error {
 func runApprove(args []string) error {
 	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
 	addr := fs.String("addr", "http://127.0.0.1:18090", "HITL approval server base URL")
+	token := fs.String("token", "", "bearer token for HITL server (defaults to MCP_GUARD_HITL_TOKEN)")
 	allow := fs.Bool("allow", false, "approve the pending request")
 	deny := fs.Bool("deny", false, "deny the pending request")
 	comment := fs.String("comment", "", "optional operator comment")
@@ -714,7 +742,7 @@ func runApprove(args []string) error {
 		a := args[i]
 		if strings.HasPrefix(a, "-") {
 			flagArgs = append(flagArgs, a)
-			if (a == "--addr" || a == "-addr" || a == "--comment" || a == "-comment") && i+1 < len(args) {
+			if (a == "--addr" || a == "-addr" || a == "--token" || a == "-token" || a == "--comment" || a == "-comment") && i+1 < len(args) {
 				i++
 				flagArgs = append(flagArgs, args[i])
 			}
@@ -727,11 +755,12 @@ func runApprove(args []string) error {
 	}
 	posArgs = append(posArgs, fs.Args()...)
 
+	tok := resolveToken(*token, "MCP_GUARD_HITL_TOKEN")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	if len(posArgs) == 0 || posArgs[0] == "list" {
-		reqs, err := policy.ListRemoteApprovals(ctx, *addr)
+		reqs, err := policy.ListRemoteApprovals(ctx, *addr, tok)
 		if err != nil {
 			return err
 		}
@@ -749,13 +778,14 @@ func runApprove(args []string) error {
 	if *allow == *deny {
 		return errors.New("specify exactly one of --allow or --deny")
 	}
-	return policy.DecideRemoteApproval(ctx, *addr, posArgs[0], *allow, *comment)
+	return policy.DecideRemoteApproval(ctx, *addr, tok, posArgs[0], *allow, *comment)
 }
 
 func runPolicyServer(args []string) error {
 	fs := flag.NewFlagSet("policy-server", flag.ContinueOnError)
 	policyPath := fs.String("policy", "", "path to YAML policy file (required)")
 	listenAddr := fs.String("listen", "127.0.0.1:18100", "HTTP listen address for decision API")
+	authToken := fs.String("auth-token", "", "bearer token for /v1/* endpoints (defaults to MCP_GUARD_POLICY_TOKEN or random 256-bit token)")
 	taintMode := fs.String("taint-mode", "", "optional override for defaults.taint_mode (binary | provenance)")
 	classifierURL := fs.String("classifier-url", "", "optional prompt-injection classifier HTTP base URL")
 	if err := fs.Parse(args); err != nil {
@@ -794,12 +824,27 @@ func runPolicyServer(args []string) error {
 	}
 
 	srv := policy.NewDecisionServer(eng, redactor)
+	if tok := resolveToken(*authToken, "MCP_GUARD_POLICY_TOKEN"); tok != "" {
+		srv.AuthToken = tok
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	fmt.Fprintf(os.Stderr, "mcp-guard policy-server listening on http://%s (policy=%s taint_mode=%s)\n",
-		*listenAddr, *policyPath, polCfg.Defaults.TaintMode)
+	if resolveToken(*authToken, "MCP_GUARD_POLICY_TOKEN") == "" {
+		fmt.Fprintf(os.Stderr, "mcp-guard policy-server listening on http://%s (policy=%s taint_mode=%s token=%s)\n",
+			*listenAddr, *policyPath, polCfg.Defaults.TaintMode, srv.AuthToken)
+	} else {
+		fmt.Fprintf(os.Stderr, "mcp-guard policy-server listening on http://%s (policy=%s taint_mode=%s auth=configured)\n",
+			*listenAddr, *policyPath, polCfg.Defaults.TaintMode)
+	}
 	return srv.ListenAndServe(ctx, *listenAddr)
+}
+
+func resolveToken(flagVal, envKey string) string {
+	if s := strings.TrimSpace(flagVal); s != "" {
+		return s
+	}
+	return strings.TrimSpace(os.Getenv(envKey))
 }
 
 func fetchUpstreamTools(ctx context.Context, mode, serverName, upstreamURL string, cmdArgs []string) ([]protocol.Tool, string, error) {

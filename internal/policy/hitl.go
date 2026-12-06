@@ -24,6 +24,7 @@ type pendingApproval struct {
 type QueueApprover struct {
 	Timeout    time.Duration
 	WebhookURL string
+	AuthToken  string
 	Client     *http.Client
 	OnPending  func(ApprovalRequest)
 
@@ -31,7 +32,8 @@ type QueueApprover struct {
 	pending map[string]pendingApproval
 }
 
-// NewQueueApprover creates a QueueApprover with fail-closed timeout enforcement.
+// NewQueueApprover creates a QueueApprover with fail-closed timeout enforcement
+// and a randomly generated 256-bit bearer token for its HTTP API.
 func NewQueueApprover(timeout time.Duration, webhookURL string) *QueueApprover {
 	if timeout <= 0 {
 		timeout = 60 * time.Second
@@ -39,6 +41,7 @@ func NewQueueApprover(timeout time.Duration, webhookURL string) *QueueApprover {
 	return &QueueApprover{
 		Timeout:    timeout,
 		WebhookURL: webhookURL,
+		AuthToken:  NewAuthToken(),
 		Client:     &http.Client{Timeout: 5 * time.Second},
 		pending:    make(map[string]pendingApproval),
 	}
@@ -47,7 +50,7 @@ func NewQueueApprover(timeout time.Duration, webhookURL string) *QueueApprover {
 // RequestApproval registers req, optionally notifies WebhookURL, and blocks until resolved or timed out.
 func (q *QueueApprover) RequestApproval(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error) {
 	if req.ID == "" {
-		req.ID = fmt.Sprintf("hitl-%d", time.Now().UnixNano())
+		req.ID = NewHITLID()
 	}
 	if req.CreatedAt.IsZero() {
 		req.CreatedAt = time.Now().UTC()
@@ -173,8 +176,23 @@ func (q *QueueApprover) Resolve(id string, dec ApprovalDecision) bool {
 	}
 }
 
-// ServeHTTP exposes /approvals and /approvals/{id}/decide for CLI operator interaction.
+// ServeHTTP exposes /approvals and /approvals/{id}/decide for CLI operator interaction,
+// protected by Host (DNS rebinding), Origin (CSRF), Bearer token, and Content-Type checks.
 func (q *QueueApprover) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if err := ValidateLocalhostHost(r); err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	if err := ValidateOrigin(r); err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	if err := ValidateBearerToken(r, q.AuthToken); err != nil {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="mcp-guard-hitl"`)
+		http.Error(w, err.Error(), http.StatusUnauthorized)
+		return
+	}
+
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/approvals":
 		w.Header().Set("Content-Type", "application/json")
@@ -182,6 +200,10 @@ func (q *QueueApprover) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"approvals": q.ListPending(),
 		})
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/approvals/") && strings.HasSuffix(r.URL.Path, "/decide"):
+		if err := RequireJSONContentType(r); err != nil {
+			http.Error(w, err.Error(), http.StatusUnsupportedMediaType)
+			return
+		}
 		id := strings.TrimPrefix(r.URL.Path, "/approvals/")
 		id = strings.TrimSuffix(id, "/decide")
 		if id == "" || strings.Contains(id, "/") {
@@ -241,11 +263,14 @@ func (q *QueueApprover) StartServer(ctx context.Context, addr string) error {
 }
 
 // ListRemoteApprovals queries pending approvals from a running mcp-guard proxy HITL server.
-func ListRemoteApprovals(ctx context.Context, baseURL string) ([]ApprovalRequest, error) {
+func ListRemoteApprovals(ctx context.Context, baseURL, token string) ([]ApprovalRequest, error) {
 	url := strings.TrimRight(baseURL, "/") + "/approvals"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 	if err != nil {
@@ -265,7 +290,7 @@ func ListRemoteApprovals(ctx context.Context, baseURL string) ([]ApprovalRequest
 }
 
 // DecideRemoteApproval submits an allow/deny decision to a running mcp-guard proxy HITL server.
-func DecideRemoteApproval(ctx context.Context, baseURL, id string, approved bool, comment string) error {
+func DecideRemoteApproval(ctx context.Context, baseURL, token, id string, approved bool, comment string) error {
 	url := fmt.Sprintf("%s/approvals/%s/decide", strings.TrimRight(baseURL, "/"), id)
 	body, _ := json.Marshal(map[string]any{
 		"approved": approved,
@@ -277,6 +302,9 @@ func DecideRemoteApproval(ctx context.Context, baseURL, id string, approved bool
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 	if err != nil {
 		return err

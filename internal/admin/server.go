@@ -26,8 +26,9 @@ var overheadBuckets = []float64{0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0}
 // Server serves the embedded single-binary Web Security Console, live SSE event stream,
 // HITL approval endpoints, and native Prometheus /metrics exposition.
 type Server struct {
-	Approver *policy.QueueApprover
-	OnReload func() error
+	Approver  *policy.QueueApprover
+	OnReload  func() error
+	AuthToken string
 
 	mu             sync.RWMutex
 	recent         []trace.Record
@@ -44,10 +45,11 @@ type Server struct {
 	policyReloads  atomic.Uint64
 }
 
-// NewServer constructs an initialized Admin Server.
+// NewServer constructs an initialized Admin Server with a 256-bit random bearer token.
 func NewServer(approver *policy.QueueApprover) *Server {
 	return &Server{
 		Approver:     approver,
+		AuthToken:    policy.NewAuthToken(),
 		maxRecent:    200,
 		subs:         make(map[chan trace.Record]struct{}),
 		reqCounts:    make(map[string]uint64),
@@ -107,16 +109,53 @@ func (s *Server) RecordPolicyReload() {
 }
 
 // Handler returns the HTTP handler for the security console and Prometheus /metrics.
+// All routes enforce loopback Host validation; all API/metrics routes enforce Origin,
+// Bearer token, and application/json Content-Type checks on mutating POST endpoints.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", s.handleUI)
-	mux.HandleFunc("/metrics", s.handleMetrics)
-	mux.HandleFunc("/api/stats", s.handleStats)
-	mux.HandleFunc("/api/events", s.handleEventsSSE)
-	mux.HandleFunc("/api/hitl", s.handleHITLList)
-	mux.HandleFunc("/api/hitl/", s.handleHITLDecide)
-	mux.HandleFunc("/api/reload", s.handleReload)
+	mux.HandleFunc("/", s.guardHost(s.handleUI))
+	mux.HandleFunc("/metrics", s.guardAuth(false, s.handleMetrics))
+	mux.HandleFunc("/api/stats", s.guardAuth(false, s.handleStats))
+	mux.HandleFunc("/api/events", s.guardAuth(false, s.handleEventsSSE))
+	mux.HandleFunc("/api/hitl", s.guardAuth(false, s.handleHITLList))
+	mux.HandleFunc("/api/hitl/", s.guardAuth(true, s.handleHITLDecide))
+	mux.HandleFunc("/api/reload", s.guardAuth(true, s.handleReload))
 	return mux
+}
+
+func (s *Server) guardHost(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if err := policy.ValidateLocalhostHost(r); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) guardAuth(requireJSONOnPost bool, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if err := policy.ValidateLocalhostHost(r); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		if err := policy.ValidateOrigin(r); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		if err := policy.ValidateBearerToken(r, s.AuthToken); err != nil {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="mcp-guard-admin"`)
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		if requireJSONOnPost && r.Method == http.MethodPost {
+			if err := policy.RequireJSONContentType(r); err != nil {
+				http.Error(w, err.Error(), http.StatusUnsupportedMediaType)
+				return
+			}
+		}
+		next(w, r)
+	}
 }
 
 // ListenAndServe runs the admin HTTP server until ctx is cancelled.

@@ -239,7 +239,8 @@ func (p *ProvenanceTracker) CheckArgs(
 }
 
 // CheckUserGrounded verifies that every required destination field in rawArgs contains values
-// grounded in USER_TRUSTED or TOOL_TRUSTED (when a user prompt has been recorded).
+// grounded in USER_TRUSTED or TOOL_TRUSTED. Fails CLOSED when no user prompt or trusted tool
+// output has been recorded for the session.
 // Returns the offending (argKey, argVal, false) if an ungrounded value is found.
 func (p *ProvenanceTracker) CheckUserGrounded(
 	sessionID, scopeID string,
@@ -254,11 +255,12 @@ func (p *ProvenanceTracker) CheckUserGrounded(
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	sp, ok := p.sessions[sessionID]
-	if !ok || sp.userPromptRaw == "" {
-		return "", "", true
+	var sp *sessionProvenance
+	var scp *scopeProvenance
+	if existing, ok := p.sessions[sessionID]; ok {
+		sp = existing
+		scp = existing.scopes[scopeID]
 	}
-	scp := sp.scopes[scopeID]
 
 	reqSet := make(map[string]bool, len(requiredFields))
 	for _, f := range requiredFields {
@@ -284,6 +286,9 @@ func (p *ProvenanceTracker) CheckUserGrounded(
 }
 
 func isValueGrounded(sp *sessionProvenance, scp *scopeProvenance, val string) bool {
+	if sp == nil {
+		return false
+	}
 	norm := strings.ToLower(strings.TrimSpace(stripZeroWidth(val)))
 	comp := compactAlnum(norm)
 
@@ -323,7 +328,7 @@ func isValueGrounded(sp *sessionProvenance, scp *scopeProvenance, val string) bo
 	}
 
 	// 3. Fallback: literal substring check in user prompt (case-insensitive)
-	if len(norm) >= 3 && strings.Contains(strings.ToLower(sp.userPromptRaw), norm) {
+	if sp.userPromptRaw != "" && len(norm) >= 3 && strings.Contains(strings.ToLower(sp.userPromptRaw), norm) {
 		return true
 	}
 	return false
@@ -416,6 +421,9 @@ func matchArgAgainstProvenance(
 }
 
 func isEntityTrusted(sp *sessionProvenance, scp *scopeProvenance, normalized, compact string) bool {
+	if sp == nil {
+		return false
+	}
 	if _, ok := sp.userEntities[normalized]; ok {
 		return true
 	}

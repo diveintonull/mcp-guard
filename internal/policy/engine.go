@@ -458,10 +458,14 @@ func (e *Engine) Evaluate(sessionID, scopeID, toolName string, rawArgs json.RawM
 				}
 			}
 			if badKey, badVal, grounded := e.Provenance.CheckUserGrounded(sessionID, scopeID, rawArgs, tp.RequireUserGroundedArgs); !grounded {
+				reason := fmt.Sprintf("tainted session: required argument %q (%q) is not grounded in user prompt or trusted tool output", badKey, badVal)
+				if !e.Provenance.HasUserPrompt(sessionID) {
+					reason += " (no user_prompt registered for session; fail-closed)"
+				}
 				return Decision{
 					Action: tp.OnTainted,
 					Rule:   fmt.Sprintf("provenance_ungrounded_%s_%s", toolName, tp.OnTainted),
-					Reason: fmt.Sprintf("tainted session: required argument %q (%q) is not grounded in user prompt or trusted tool output", badKey, badVal),
+					Reason: reason,
 					Taint:  taint,
 				}
 			}
@@ -622,7 +626,6 @@ func (e *Engine) checkDomains(tp ToolPolicy, args []flatArg, extraHosts []string
 type PolicyInterceptor struct {
 	Engine        *Engine
 	ScopeResolver func(reqCtx *protocol.RequestContext) string
-	hitlSeq       atomic.Uint64
 }
 
 // OnRequest implements protocol.Interceptor.
@@ -716,7 +719,7 @@ func (p *PolicyInterceptor) OnRequest(ctx context.Context, reqCtx *protocol.Requ
 				fmt.Sprintf("tool %q requires HITL approval but no approver is configured", params.Name), dec), nil
 		}
 		req := ApprovalRequest{
-			ID:        fmt.Sprintf("hitl-%d", p.hitlSeq.Add(1)),
+			ID:        NewHITLID(),
 			SessionID: reqCtx.SessionID,
 			Server:    reqCtx.Server,
 			Tool:      params.Name,

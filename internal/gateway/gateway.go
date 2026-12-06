@@ -134,7 +134,6 @@ type VirtualGateway struct {
 	sessMu      sync.Mutex
 	sessions    map[string]*gwSession
 	spanSeq     atomic.Uint64
-	hitlSeq     atomic.Uint64
 }
 
 // Options configures a VirtualGateway instance.
@@ -448,7 +447,7 @@ func (g *VirtualGateway) handleToolsCall(ctx context.Context, sessionID, scopeID
 				fmt.Sprintf("tool %q requires HITL approval but no approver configured", params.Name), dec)
 		}
 		appDec, err := g.engine.Approver.RequestApproval(ctx, policy.ApprovalRequest{
-			ID:        fmt.Sprintf("hitl-%d", g.hitlSeq.Add(1)),
+			ID:        policy.NewHITLID(),
 			SessionID: sessionID,
 			Server:    srvName,
 			Tool:      params.Name,

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -341,6 +342,24 @@ func (c *PolicyConfig) normalizeAndValidate() error {
 	}
 
 	return nil
+}
+
+// ToolsRequiringUserPrompt returns the sorted tool names that configure require_user_grounded_args.
+// Because standard MCP stdio/HTTP transports do not carry the user's original prompt, those rules
+// fail closed unless the agent/harness injects user_prompt via policy-server (/v1/session) or
+// values are grounded by a trust_level: trusted tool in the same session.
+func (c *PolicyConfig) ToolsRequiringUserPrompt() []string {
+	if c == nil {
+		return nil
+	}
+	var tools []string
+	for name, tp := range c.Tools {
+		if len(tp.RequireUserGroundedArgs) > 0 {
+			tools = append(tools, name)
+		}
+	}
+	sort.Strings(tools)
+	return tools
 }
 
 func isValidAction(a Action) bool {

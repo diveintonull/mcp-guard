@@ -56,31 +56,71 @@ type ObserveResponse struct {
 // so external evaluation harnesses (such as official AgentDojo) execute the exact same
 // Go engine, taint tracker, provenance graph, and secret redactor as the MCP proxy.
 type DecisionServer struct {
-	Engine   *Engine
-	Redactor func(text string) (string, bool)
+	Engine    *Engine
+	Redactor  func(text string) (string, bool)
+	AuthToken string
 
 	mu           sync.RWMutex
 	taskPolicies map[string]*PolicyConfig
 }
 
-// NewDecisionServer creates a DecisionServer backed by engine and an optional response redactor.
+// NewDecisionServer creates a DecisionServer backed by engine, an optional response redactor,
+// and an auto-generated 256-bit bearer token protecting all /v1/* endpoints.
 func NewDecisionServer(engine *Engine, redactor func(string) (string, bool)) *DecisionServer {
 	return &DecisionServer{
 		Engine:       engine,
 		Redactor:     redactor,
+		AuthToken:    NewAuthToken(),
 		taskPolicies: make(map[string]*PolicyConfig),
 	}
 }
 
 // Handler returns the HTTP handler serving /healthz, /v1/session, /v1/evaluate, and /v1/observe.
+// All routes enforce loopback Host validation; /v1/* routes enforce Origin, Bearer token,
+// and application/json Content-Type checks.
 func (s *DecisionServer) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", s.handleHealthz)
-	mux.HandleFunc("/v1/session", s.handleSession)
-	mux.HandleFunc("/v1/session/", s.handleSessionByID)
-	mux.HandleFunc("/v1/evaluate", s.handleEvaluate)
-	mux.HandleFunc("/v1/observe", s.handleObserve)
+	mux.HandleFunc("/healthz", s.guardHost(s.handleHealthz))
+	mux.HandleFunc("/v1/session", s.guardAuth(true, s.handleSession))
+	mux.HandleFunc("/v1/session/", s.guardAuth(false, s.handleSessionByID))
+	mux.HandleFunc("/v1/evaluate", s.guardAuth(true, s.handleEvaluate))
+	mux.HandleFunc("/v1/observe", s.guardAuth(true, s.handleObserve))
 	return mux
+}
+
+func (s *DecisionServer) guardHost(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if err := ValidateLocalhostHost(r); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *DecisionServer) guardAuth(requireJSONOnPost bool, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if err := ValidateLocalhostHost(r); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		if err := ValidateOrigin(r); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		if err := ValidateBearerToken(r, s.AuthToken); err != nil {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="mcp-guard-policy-server"`)
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		if requireJSONOnPost && r.Method == http.MethodPost {
+			if err := RequireJSONContentType(r); err != nil {
+				http.Error(w, err.Error(), http.StatusUnsupportedMediaType)
+				return
+			}
+		}
+		next(w, r)
+	}
 }
 
 // ListenAndServe runs the policy decision server until ctx is cancelled.
