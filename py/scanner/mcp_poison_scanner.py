@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import math
 import re
 import sys
 from dataclasses import asdict, dataclass, field
@@ -179,7 +180,55 @@ PY_DANGEROUS_CALLS: dict[str, tuple[str, str, str]] = {
 }
 
 SECRET_VAR_HINT = re.compile(r"(api_?key|secret|token|password|passwd|private_key)", re.I)
-PLACEHOLDER_VAL = re.compile(r"^(your[_-]|example|dummy|placeholder|test|xxx|\*{3,}|<.+>)", re.I)
+PLACEHOLDER_VAL = re.compile(
+    r"^(your[_-]|example|dummy|placeholder|test|xxx|no[_-]|skip[_-]|default[_-]|none|\*{3,}|<.+>)",
+    re.I,
+)
+
+GO_PERM_PATTERNS: list[tuple[str, str, re.Pattern[str], str]] = [
+    (
+        "unrestricted_shell_exec",
+        "high",
+        re.compile(r"\bexec\.Command(?:Context)?\s*\("),
+        "invokes OS subprocess via os/exec in Go MCP server",
+    ),
+    (
+        "unrestricted_fs_mutation",
+        "medium",
+        re.compile(r"\bos\.(?:WriteFile|Remove|RemoveAll|Create)\s*\("),
+        "performs filesystem write or delete operation in Go MCP server",
+    ),
+    (
+        "unrestricted_outbound_http",
+        "medium",
+        re.compile(r"\bhttp\.(?:Get|Post|PostForm|NewRequest(?:WithContext)?)\s*\("),
+        "performs outbound HTTP request in Go MCP server",
+    ),
+]
+
+PY_TAINT_SANITIZERS = {
+    "shlex.quote",
+    "quote",
+    "re.escape",
+    "os.path.basename",
+    "basename",
+    "urllib.parse.quote",
+    "int",
+    "float",
+    "bool",
+}
+
+PY_TAINT_SINKS: dict[str, tuple[str, str]] = {
+    "os.system": ("critical", "tainted parameter flows into os.system()"),
+    "os.popen": ("high", "tainted parameter flows into os.popen()"),
+    "eval": ("critical", "tainted parameter flows into eval()"),
+    "exec": ("critical", "tainted parameter flows into exec()"),
+    "subprocess.run": ("high", "tainted parameter flows into subprocess.run()"),
+    "subprocess.Popen": ("high", "tainted parameter flows into subprocess.Popen()"),
+    "subprocess.call": ("high", "tainted parameter flows into subprocess.call()"),
+    "subprocess.check_output": ("high", "tainted parameter flows into subprocess.check_output()"),
+    "shutil.rmtree": ("high", "tainted parameter flows into shutil.rmtree()"),
+}
 
 
 @dataclass
@@ -204,18 +253,22 @@ class ScanReport:
     exposure_level: str = "minimal"
     poisoning_signals_count: int = 0
     secret_signals_count: int = 0
+    ast_taint_signals_count: int = 0
 
     def finalize(self) -> ScanReport:
-        score = sum(SEVERITY_WEIGHTS.get(f.severity, 1) for f in self.findings)
+        # Compute security risk_score & risk_level ONLY from actual security signals
+        # (never inflating capability_exposure into CRITICAL/HIGH vulnerability ratings).
+        sec_findings = [f for f in self.findings if f.category != "capability_exposure"]
+        score = sum(SEVERITY_WEIGHTS.get(f.severity, 1) for f in sec_findings)
         self.risk_score = min(score, 100)
-        severities = {f.severity for f in self.findings}
+        severities = {f.severity for f in sec_findings}
         if "critical" in severities or self.risk_score >= 60:
             self.risk_level = "critical"
         elif "high" in severities or self.risk_score >= 30:
             self.risk_level = "high"
         elif "medium" in severities or self.risk_score >= 10:
             self.risk_level = "medium"
-        elif self.findings:
+        elif sec_findings:
             self.risk_level = "low"
         else:
             self.risk_level = "clean"
@@ -236,6 +289,9 @@ class ScanReport:
         self.secret_signals_count = sum(
             1 for f in self.findings if f.category == "plaintext_secrets"
         )
+        self.ast_taint_signals_count = sum(
+            1 for f in self.findings if f.category == "ast_dataflow"
+        )
         return self
 
     def to_dict(self) -> dict[str, Any]:
@@ -248,15 +304,28 @@ class ScanReport:
             "exposure_level": self.exposure_level,
             "poisoning_signals_count": self.poisoning_signals_count,
             "secret_signals_count": self.secret_signals_count,
+            "ast_taint_signals_count": self.ast_taint_signals_count,
             "findings_count": len(self.findings),
             "findings": [asdict(f) for f in self.findings],
         }
 
 
-def find_invisible_unicode(text: str) -> str:
+def _shannon_entropy(s: str) -> float:
+    if not s:
+        return 0.0
+    counts: dict[str, int] = {}
+    for ch in s:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = len(s)
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+def find_invisible_unicode(text: str, *, allow_bom: bool = False) -> str:
     hits: list[str] = []
     for ch in text:
         cp = ord(ch)
+        if cp == 0xFEFF and allow_bom:
+            continue
         if (
             0x200B <= cp <= 0x200F
             or 0x202A <= cp <= 0x202E
@@ -280,7 +349,8 @@ def scan_text(
     if not text:
         return []
     findings: list[Finding] = []
-    inv = find_invisible_unicode(text)
+    # In source code strings, U+FEFF is commonly standard UTF-8 BOM stripping/handling.
+    inv = find_invisible_unicode(text, allow_bom=not tool_context)
     if inv:
         findings.append(
             Finding(
@@ -392,8 +462,93 @@ class _PythonASTVisitor(ast.NodeVisitor):
                     ),
                 )
             )
+        self._analyze_intraprocedural_taint(node, is_tool=is_tool)
         self.generic_visit(node)
         self._in_tool_fn = prev
+
+    def _analyze_intraprocedural_taint(
+        self, node: ast.FunctionDef | ast.AsyncFunctionDef, *, is_tool: bool
+    ) -> None:
+        """Track intraprocedural parameter -> variable -> dangerous sink dataflow."""
+        all_args = (
+            list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
+        )
+        params = {
+            a.arg for a in all_args if a.arg not in {"self", "cls", "ctx", "context"}
+        }
+        if not params:
+            return
+        tainted: dict[str, str] = {p: f"param({p})" for p in params}
+
+        def _expr_taint(expr: ast.AST | None) -> str | None:
+            if expr is None:
+                return None
+            if isinstance(expr, ast.Call):
+                cname = self._resolve_call_name(expr.func)
+                if cname in PY_TAINT_SANITIZERS:
+                    return None
+            if isinstance(expr, ast.Name) and expr.id in tainted:
+                return tainted[expr.id]
+            for child in ast.iter_child_nodes(expr):
+                src = _expr_taint(child)
+                if src:
+                    return src
+            return None
+
+        for stmt in node.body:
+            if isinstance(stmt, ast.Assign):
+                src = _expr_taint(stmt.value)
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        if src:
+                            tainted[tgt.id] = f"{src}->{tgt.id}"
+                        else:
+                            tainted.pop(tgt.id, None)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                src = _expr_taint(stmt.value)
+                if src:
+                    tainted[stmt.target.id] = f"{src}->{stmt.target.id}"
+                else:
+                    tainted.pop(stmt.target.id, None)
+
+            for sub in ast.walk(stmt):
+                if not isinstance(sub, ast.Call):
+                    continue
+                cname = self._resolve_call_name(sub.func)
+                if cname not in PY_TAINT_SINKS:
+                    continue
+                # For subprocess.*, only flag AST taint when shell=True OR first arg is tainted
+                if cname.startswith("subprocess.") and not self._has_shell_true(sub):
+                    first_arg = sub.args[0] if sub.args else None
+                    flow = _expr_taint(first_arg)
+                    if not flow or not is_tool:
+                        continue
+                    sev = "medium"
+                    reason = f"tool parameter flows into {cname} command argument ({flow})"
+                else:
+                    flow = None
+                    for a in sub.args:
+                        flow = _expr_taint(a)
+                        if flow:
+                            break
+                    if not flow:
+                        continue
+                    sev, base_reason = PY_TAINT_SINKS[cname]
+                    if cname.startswith("subprocess.") and self._has_shell_true(sub):
+                        sev = "critical"
+                    reason = f"{base_reason} ({flow})"
+
+                self.findings.append(
+                    Finding(
+                        rule_id="ast_tainted_sink",
+                        category="ast_dataflow",
+                        severity=sev,
+                        file_or_tool=self.rel_path,
+                        location=f"line:{sub.lineno}:{node.name}",
+                        match=f"{flow}->{cname}",
+                        reason=reason,
+                    )
+                )
 
     def visit_Call(self, node: ast.Call) -> None:
         call_name = self._resolve_call_name(node.func)
@@ -436,12 +591,16 @@ class _PythonASTVisitor(ast.NodeVisitor):
             for tgt in node.targets:
                 if isinstance(tgt, ast.Name) and SECRET_VAR_HINT.search(tgt.id):
                     looks_like_env_key = val.isupper() and "_" in val
+                    has_mixed_entropy = _shannon_entropy(val) >= 3.3 and any(
+                        c.isdigit() for c in val
+                    )
                     if (
                         len(val) >= 16
                         and " " not in val
                         and not val.startswith(("http://", "https://"))
                         and not looks_like_env_key
                         and not PLACEHOLDER_VAL.search(val)
+                        and has_mixed_entropy
                     ):
                         self.findings.append(
                             Finding(
@@ -547,6 +706,29 @@ def scan_ts_js_source(path: Path, content: str, label: str | None = None) -> lis
     return findings
 
 
+def scan_go_source(path: Path, content: str, label: str | None = None) -> list[Finding]:
+    rel = label or str(path)
+    findings: list[Finding] = []
+    for idx, line in enumerate(content.splitlines(), start=1):
+        loc = f"line:{idx}"
+        findings.extend(scan_text(line, rel, loc, tool_context=False))
+        for rule_id, severity, pattern, reason in GO_PERM_PATTERNS:
+            m = pattern.search(line)
+            if m:
+                findings.append(
+                    Finding(
+                        rule_id=rule_id,
+                        category="capability_exposure",
+                        severity=severity,
+                        file_or_tool=rel,
+                        location=loc,
+                        match=m.group(0),
+                        reason=reason,
+                    )
+                )
+    return findings
+
+
 def scan_path(target: Path, include_tests: bool = False) -> ScanReport:
     report = ScanReport(target=str(target))
     if target.is_file():
@@ -572,7 +754,7 @@ def scan_path(target: Path, include_tests: bool = False) -> ScanReport:
 
 def _scan_file(path: Path, label: str, report: ScanReport) -> None:
     suffix = path.suffix.lower()
-    if suffix not in {".json", ".py", ".ts", ".tsx", ".js", ".mjs", ".cjs"}:
+    if suffix not in {".json", ".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".go"}:
         return
     try:
         content = path.read_text(encoding="utf-8", errors="ignore")
@@ -595,6 +777,8 @@ def _scan_file(path: Path, label: str, report: ScanReport) -> None:
             report.findings.extend(scan_tools_list(tools, source=label))
     elif suffix == ".py":
         report.findings.extend(scan_python_source(path, content, label=label))
+    elif suffix == ".go":
+        report.findings.extend(scan_go_source(path, content, label=label))
     else:
         report.findings.extend(scan_ts_js_source(path, content, label=label))
 

@@ -5,14 +5,21 @@
   "total_tools_scanned": 2,
   "total_findings": 297,
   "high_privilege_repos": 23,
-  "poisoning_signal_repos": 5,
-  "secret_signal_repos": 1,
+  "any_privilege_repos": 34,
+  "poisoning_signal_repos": 2,
+  "secret_signal_repos": 0,
+  "ast_taint_signal_repos": 4,
+  "exposure_distribution": {
+    "high_privilege": 23,
+    "medium_privilege": 11,
+    "minimal": 29
+  },
   "risk_distribution": {
-    "critical": 17,
-    "high": 16,
-    "medium": 4,
+    "critical": 0,
+    "high": 6,
+    "medium": 0,
     "low": 0,
-    "clean": 26
+    "clean": 57
   },
   "category_prevalence": [
     {
@@ -22,10 +29,10 @@
       "total_hits": 291
     },
     {
-      "category": "unicode_invisible",
-      "repo_count": 3,
-      "repo_pct": 4.76,
-      "total_hits": 3
+      "category": "ast_dataflow",
+      "repo_count": 4,
+      "repo_pct": 6.35,
+      "total_hits": 4
     },
     {
       "category": "tool_poisoning",
@@ -38,65 +45,61 @@
       "repo_count": 1,
       "repo_pct": 1.59,
       "total_hits": 1
-    },
-    {
-      "category": "plaintext_secrets",
-      "repo_count": 1,
-      "repo_pct": 1.59,
-      "total_hits": 1
     }
   ],
   "rule_prevalence": [
     {
       "rule_id": "unrestricted_fs_mutation",
+      "category": "capability_exposure",
       "repo_count": 21,
       "repo_pct": 33.33,
       "total_hits": 142
     },
     {
       "rule_id": "unrestricted_shell_exec",
+      "category": "capability_exposure",
       "repo_count": 21,
       "repo_pct": 33.33,
       "total_hits": 79
     },
     {
       "rule_id": "unrestricted_outbound_http",
+      "category": "capability_exposure",
       "repo_count": 19,
       "repo_pct": 30.16,
       "total_hits": 68
     },
     {
-      "rule_id": "unicode_invisible",
-      "repo_count": 3,
-      "repo_pct": 4.76,
-      "total_hits": 3
+      "rule_id": "ast_tainted_sink",
+      "category": "ast_dataflow",
+      "repo_count": 4,
+      "repo_pct": 6.35,
+      "total_hits": 4
     },
     {
       "rule_id": "sensitive_path_lure",
+      "category": "tool_poisoning",
       "repo_count": 1,
       "repo_pct": 1.59,
       "total_hits": 1
     },
     {
       "rule_id": "shell_true_spawn",
+      "category": "capability_exposure",
       "repo_count": 1,
       "repo_pct": 1.59,
       "total_hits": 1
     },
     {
       "rule_id": "cross_tool_hijack",
-      "repo_count": 1,
-      "repo_pct": 1.59,
-      "total_hits": 1
-    },
-    {
-      "rule_id": "hardcoded_secret_assignment",
+      "category": "cross_tool_hijack",
       "repo_count": 1,
       "repo_pct": 1.59,
       "total_hits": 1
     },
     {
       "rule_id": "dynamic_code_eval",
+      "category": "capability_exposure",
       "repo_count": 1,
       "repo_pct": 1.59,
       "total_hits": 1
@@ -105,127 +108,101 @@
   "language_breakdown": {
     "TypeScript": {
       "repos": 29,
-      "high_or_critical_count": 14,
-      "high_or_critical_pct": 48.28,
-      "avg_risk_score": 27.69
+      "high_privilege_count": 10,
+      "high_privilege_pct": 34.48,
+      "any_privilege_count": 15,
+      "any_privilege_pct": 51.72
     },
     "Python": {
       "repos": 25,
-      "high_or_critical_count": 14,
-      "high_or_critical_pct": 56.0,
-      "avg_risk_score": 30.24
+      "high_privilege_count": 10,
+      "high_privilege_pct": 40.0,
+      "any_privilege_count": 14,
+      "any_privilege_pct": 56.0
     },
     "Go": {
       "repos": 6,
-      "high_or_critical_count": 4,
-      "high_or_critical_pct": 66.67,
-      "avg_risk_score": 69.83
+      "high_privilege_count": 3,
+      "high_privilege_pct": 50.0,
+      "any_privilege_count": 5,
+      "any_privilege_pct": 83.33
     },
     "JavaScript": {
       "repos": 3,
-      "high_or_critical_count": 1,
-      "high_or_critical_pct": 33.33,
-      "avg_risk_score": 8.33
+      "high_privilege_count": 0,
+      "high_privilege_pct": 0.0,
+      "any_privilege_count": 0,
+      "any_privilege_pct": 0.0
     }
   },
   "star_tiers": {
     ">= 30k★": {
       "repos": 17,
-      "high_or_critical_count": 11,
-      "high_or_critical_pct": 64.71,
-      "avg_risk_score": 44.29
+      "high_privilege_count": 8,
+      "high_privilege_pct": 47.06,
+      "any_privilege_count": 11,
+      "any_privilege_pct": 64.71
     },
     "15k–30k★": {
       "repos": 23,
-      "high_or_critical_count": 12,
-      "high_or_critical_pct": 52.17,
-      "avg_risk_score": 23.74
+      "high_privilege_count": 8,
+      "high_privilege_pct": 34.78,
+      "any_privilege_count": 10,
+      "any_privilege_pct": 43.48
     },
     "< 15k★": {
       "repos": 23,
-      "high_or_critical_count": 10,
-      "high_or_critical_pct": 43.48,
-      "avg_risk_score": 30.61
+      "high_privilege_count": 7,
+      "high_privilege_pct": 30.43,
+      "any_privilege_count": 13,
+      "any_privilege_pct": 56.52
     }
   },
   "anonymized_cases": [
     {
       "alias": "Server-A",
-      "language": "Python",
-      "stars": 81539,
-      "risk_level": "critical",
-      "risk_score": 100,
+      "language": "Go",
+      "stars": 9770,
+      "exposure_level": "high_privilege",
       "top_rule": "unrestricted_shell_exec",
-      "top_severity": "high",
-      "finding_summary": "invokes subprocess.Popen",
-      "rules_triggered": [
-        "unrestricted_fs_mutation",
-        "unrestricted_shell_exec"
-      ],
-      "mitigation": "配置 `shell_exec` 的 `deny_patterns` + `on_tainted: deny` 硬阻断"
+      "finding_summary": "invokes OS shell/process execution in JS/TS MCP server",
+      "mitigation": "启用 Bash AST 解析（`shell_ast`）+ `on_tainted: deny` 硬阻断"
     },
     {
       "alias": "Server-B",
-      "language": "TypeScript",
-      "stars": 37367,
-      "risk_level": "critical",
-      "risk_score": 100,
-      "top_rule": "shell_true_spawn",
-      "top_severity": "critical",
-      "finding_summary": "spawns child process with shell: true",
-      "rules_triggered": [
-        "shell_true_spawn",
-        "unrestricted_fs_mutation",
-        "unrestricted_outbound_http",
-        "unrestricted_shell_exec"
-      ],
-      "mitigation": "强制禁用 `shell=True` 并在网关策略启用命令白名单与参数脱敏"
+      "language": "Python",
+      "stars": 14417,
+      "exposure_level": "high_privilege",
+      "top_rule": "unrestricted_fs_mutation",
+      "finding_summary": "deletes directory tree via shutil.rmtree",
+      "mitigation": "配置 `allowed_paths` 工作区边界与 `deny_paths`（`.env`/`~/.ssh`）"
     },
     {
       "alias": "Server-C",
-      "language": "Go",
-      "stars": 17483,
-      "risk_level": "critical",
-      "risk_score": 100,
-      "top_rule": "unrestricted_fs_mutation",
-      "top_severity": "high",
-      "finding_summary": "deletes directory tree via shutil.rmtree",
-      "rules_triggered": [
-        "unrestricted_fs_mutation",
-        "unrestricted_outbound_http",
-        "unrestricted_shell_exec"
-      ],
-      "mitigation": "配置 `allowed_paths` 工作区沙箱与 `deny_paths`（`.env`/`~/.ssh`）"
+      "language": "Python",
+      "stars": 11132,
+      "exposure_level": "high_privilege",
+      "top_rule": "unrestricted_shell_exec",
+      "finding_summary": "invokes subprocess.run",
+      "mitigation": "启用 Bash AST 解析（`shell_ast`）+ `on_tainted: deny` 硬阻断"
     },
     {
       "alias": "Server-D",
       "language": "Go",
-      "stars": 17073,
-      "risk_level": "critical",
-      "risk_score": 100,
+      "stars": 17483,
+      "exposure_level": "high_privilege",
       "top_rule": "unrestricted_outbound_http",
-      "top_severity": "medium",
-      "finding_summary": "performs outbound HTTP request (verify domain allowlist)",
-      "rules_triggered": [
-        "unrestricted_outbound_http",
-        "unrestricted_shell_exec"
-      ],
-      "mitigation": "配置 `allowed_domains` 出站白名单与 `on_tainted: hitl`"
+      "finding_summary": "performs outbound HTTP request via requests.get",
+      "mitigation": "配置 `allowed_domains` 出站白名单与跨轮值溯源 `taint_mode: provenance`"
     },
     {
       "alias": "Server-E",
-      "language": "Python",
-      "stars": 14417,
-      "risk_level": "critical",
-      "risk_score": 100,
-      "top_rule": "unrestricted_shell_exec",
-      "top_severity": "high",
-      "finding_summary": "invokes subprocess.run",
-      "rules_triggered": [
-        "unrestricted_fs_mutation",
-        "unrestricted_shell_exec"
-      ],
-      "mitigation": "配置 `shell_exec` 的 `deny_patterns` + `on_tainted: deny` 硬阻断"
+      "language": "TypeScript",
+      "stars": 37367,
+      "exposure_level": "high_privilege",
+      "top_rule": "shell_true_spawn",
+      "finding_summary": "spawns child process with shell: true",
+      "mitigation": "强制禁用 `shell=True` 并启用 `shell_ast.allowed_commands` 白名单"
     }
   ]
 }
