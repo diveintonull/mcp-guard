@@ -23,6 +23,7 @@ traces/
 *.db-wal
 *.db-shm
 *.jsonl
+!docs/benchmarks/*.jsonl
 mcp-lock.json
 
 # Local secrets & environment variables (never commit real keys!)
